@@ -7,9 +7,74 @@
 
 # COMMAND ----------
 
-# Unity Catalog variables
-catalog = "silver"
-database = "yasilvermodel"
+# ── Environment Resolution ─────────────────────────────────────────────────
+_bion_env = "dev"
+
+_ENV_CONFIG = {
+    "dev":  {
+        "catalog":             "silver",
+        "database":            "yasilvermodel",
+        "storage_account":     "",
+        "container":           "",
+        "folder_path":         "",
+        "volume_name":         "AdventureworksFolderBased2",
+        "source_catalog":      "bronze",
+        "source_database":     "raw",
+        "source_secret_scope": "",
+        "dest_secret_scope":   "",
+        "dest_root":           "",
+    },
+}
+if _bion_env not in _ENV_CONFIG:
+    raise ValueError(f"[BION] Unknown environment '{_bion_env}'. Available: {list(_ENV_CONFIG)}")
+
+_env_cfg = _ENV_CONFIG[_bion_env]
+catalog             = _env_cfg["catalog"]
+database            = _env_cfg["database"]
+storage_account     = _env_cfg["storage_account"]
+container           = _env_cfg["container"]
+folder_path         = _env_cfg["folder_path"]
+volume_name         = _env_cfg["volume_name"]
+# Empty source catalog / schema mean the destination (resolved once, here).
+source_catalog      = _env_cfg["source_catalog"] or catalog
+source_database     = _env_cfg["source_database"] or database
+source_secret_scope = _env_cfg["source_secret_scope"]
+dest_secret_scope   = _env_cfg["dest_secret_scope"]
+dest_root           = _env_cfg["dest_root"]
+
+# Fail fast with a clear message rather than emit `..TableName` into SQL
+if not catalog or not database:
+    raise ValueError(f"[BION] Environment '{_bion_env}' resolved with empty catalog={catalog!r} / database={database!r}. Set dest_catalog and target_database in the global destination block of settings.yaml (or in the environment profile).")
+
+# Substitution helper — resolves the known {token} placeholders in user-supplied
+# text (paths, queries, patterns) against the variables above. Anything else in
+# braces ({}, {0}, {a,b}, unknown names) is left untouched.
+def bion_subst(_s):
+    if not isinstance(_s, str) or '{' not in _s:
+        return _s
+    import re as _re
+    _vals = {
+        "catalog": catalog,
+        "database": database,
+        "source_catalog": source_catalog,
+        "source_database": source_database,
+        "storage_account": storage_account,
+        "container": container,
+        "folder_path": folder_path,
+        "volume_name": volume_name,
+        "source_secret_scope": source_secret_scope,
+        "dest_secret_scope": dest_secret_scope,
+        "dest_root": dest_root,
+    }
+    return _re.sub(
+        r"\{(" + "|".join(_vals) + r")\}", lambda _m: str(_vals[_m.group(1)]), _s
+    )
+
+# Resolve path tokens inside the profile's folder_path / volume_name values.
+folder_path = bion_subst(folder_path)
+volume_name = bion_subst(volume_name)
+
+print(f"[BION] Environment: {_bion_env} | catalog: {catalog}")
 
 # COMMAND ----------
 

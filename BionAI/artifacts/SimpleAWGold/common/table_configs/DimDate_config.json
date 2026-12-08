@@ -1,8 +1,6 @@
 {
   "table_name": "DimDate",
   "model_name": "SimpleAWGold",
-  "catalog": "gold",
-  "database": "yagoldmodel2",
   "source_type": "table",
   "source_path": "",
   "file_type": "parquet",
@@ -16,8 +14,6 @@
   "iso_date_folder_regex": "",
   "source_most_recent_file_only": false,
   "read_options": {},
-  "source_catalog": "silver",
-  "source_database": "yasilvermodel",
   "table_query": "SELECT\n  CAST(date_format(d, 'yyyyMMdd') AS INT) AS DateKey,\n  d                                       AS FullDate,\n  year(d)                                 AS Year,\n  quarter(d)                              AS Quarter,\n  month(d)                                AS Month,\n  date_format(d, 'MMMM')                  AS MonthName,\n  day(d)                                  AS Day,\n  dayofweek(d)                            AS DayOfWeek,\n  date_format(d, 'EEEE')                  AS DayName,\n  dayofweek(d) IN (1, 7)                  AS IsWeekend,\n  weekofyear(d)                           AS WeekOfYear,\n  CAST(date_format(d, 'yyyyMM') AS INT)   AS YearMonth\nFROM (SELECT explode(sequence(DATE'2000-01-01', DATE'2035-12-31', INTERVAL 1 DAY)) AS d)\n",
   "surrogate_keys_enabled": true,
   "passthrough_surrogate_keys": false,
@@ -92,7 +88,7 @@
     "`ChangeHash`"
   ],
   "zorder_columns": [],
-  "create_table_ddl": "CREATE TABLE IF NOT EXISTS gold.yagoldmodel2.DimDate (\n  `SurrogateKey` BINARY,\n  `SurrogateKey_Id` BIGINT,\n  `DateKey` INT,\n  `FullDate` DATE,\n  `Year` INT,\n  `Quarter` INT,\n  `Month` INT,\n  `MonthName` STRING,\n  `Day` INT,\n  `DayOfWeek` INT,\n  `DayName` STRING,\n  `IsWeekend` BOOLEAN,\n  `WeekOfYear` INT,\n  `YearMonth` INT,\n  Audit_CreatedDateTime TIMESTAMP,\n  Audit_ModifiedDateTime TIMESTAMP,\n  ChangeHash BINARY\n)\nUSING delta",
+  "create_table_ddl": "CREATE TABLE IF NOT EXISTS {catalog}.{database}.DimDate (\n  `SurrogateKey` BINARY,\n  `SurrogateKey_Id` BIGINT,\n  `DateKey` INT,\n  `FullDate` DATE,\n  `Year` INT,\n  `Quarter` INT,\n  `Month` INT,\n  `MonthName` STRING,\n  `Day` INT,\n  `DayOfWeek` INT,\n  `DayName` STRING,\n  `IsWeekend` BOOLEAN,\n  `WeekOfYear` INT,\n  `YearMonth` INT,\n  Audit_CreatedDateTime TIMESTAMP,\n  Audit_ModifiedDateTime TIMESTAMP,\n  ChangeHash BINARY\n)\nUSING delta",
   "expectations": [],
   "beginning_cell": null,
   "pre_query_cell": null,

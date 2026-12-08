@@ -16,6 +16,7 @@ biontoolkit generate --model models/silver/CustomerConformed --dry-run
 - `--dry-run` — print generated notebooks to stdout without writing files
 - `--bundle` — also generate a Databricks Asset Bundle for this run (equivalent to setting `deployment.bundle_enabled: true` just for this invocation)
 - `--classic` — skip Databricks Asset Bundle generation for this run, even if `deployment.bundle_enabled: true` (mutually exclusive with `--bundle`)
+- `--env <profile>` — pin the generated config cell to one environment profile instead of detecting it at runtime. **Normally omit it** and let the generated code detect its environment; use it only when detection cannot work (several environments in one workspace, serverless with `env_var` detection, local/CI runs) — see [Pinned generation with `--env`](#pinned-generation-with---env). An unknown profile name is a warning, not an error.
 
 ---
 
@@ -27,7 +28,12 @@ biontoolkit validate --model models/silver/CustomerConformed
 
 Reports structural errors, missing required fields, and invalid column definitions.
 
-Model-level required fields are validated before per-table checks. Missing `dest_catalog` or `target_database` produces an explicit error rather than silently generating invalid Unity Catalog 3-part names.
+Model-level required fields are validated before per-table checks. Missing `dest_catalog` or `target_database` produces an explicit error rather than silently generating invalid Unity Catalog 3-part names. `dest_catalog` is also what keeps a registered DLT pipeline in Unity Catalog: without a catalog a pipeline falls back to the legacy Hive metastore, so it is required (and `deploy --target api` refuses to register a pipeline without it).
+
+Runtime-token checks (see [Runtime tokens and `source_refs`](#runtime-tokens-and-source_refs)):
+
+- **Error** (also stops `generate`): an invalid `source_refs` name, a profile `source_refs` entry whose name is not defined in the global `source.source_refs`, a ref whose `catalog` or `database` resolves empty in any environment profile (or in the globals when there is no `environments` block), and a `{source.…}` token in `table_query`, `source.file_pattern`, a table's `source_file_pattern` or `processing.streaming_source_variable` that is malformed or names an undefined ref.
+- **Warning** (`validate` only): `<catalogname>` / `<schemaname>` in a file pattern (deprecated aliases), and a `table_query` that contains a configured catalog name as a literal followed by `.` (case-insensitive, with or without backticks). The configured names are the global and per-profile `source_catalog` / `dest_catalog` and every `source_refs` catalog; values containing `<ENV:...>` are skipped and schema names are not checked. The warning names the token to use instead (`{catalog}`, `{source_catalog}` or `{source.<name>.catalog}`).
 
 ---
 
@@ -57,6 +63,7 @@ biontoolkit deploy --model models/silver/CustomerConformed --bundle
 - `--target local|api` — `local` (default) writes to the local repo folders; `api` uploads via REST API
 - `--bundle` — also generate a Databricks Asset Bundle (`--target local` only)
 - `--classic` — skip bundle generation even if `deployment.bundle_enabled: true` (mutually exclusive with `--bundle`)
+- `--env <profile>` — pin the generated config cell to one environment profile (as `generate --env`). **Normally omit it** so the deployed code detects its environment at runtime; see [Pinned generation with `--env`](#pinned-generation-with---env) for the only cases where pinning is appropriate. With `--target api` the profile must exist in the model's `environments` block, otherwise `deploy` exits with an error before anything is deployed (a model without an `environments` block has no profiles to name). For a DLT model, `--target api --env X` also registers the pipeline with profile `X`'s `dest_catalog` / `target_database`, each falling back to the global `destination` value; without `--env` the global values are used.
 
 Runs the full generate → deploy pipeline in a single step. Deploys to local path
 (defined in `settings.yaml`) or to Databricks via REST API.
@@ -83,12 +90,12 @@ PAT token must be in the `DATABRICKS_TOKEN` environment variable — never in YA
 ### `workspace` — Manage workspace configuration
 
 ```bash
-biontoolkit workspace create --name MyWorkspace --catalog dev_catalog --cloud azure
-biontoolkit workspace list
-biontoolkit workspace show
+biontoolkit workspace create MyWorkspace --path .
+biontoolkit workspace list --path .
+biontoolkit workspace show --path .
 ```
 
-Reads/writes `workspace.yaml` in the current (or nearest parent) directory.
+`create` writes a `workspace.yaml` marker file (it holds only the workspace name), the `.core_accelerate/global_settings.yaml` settings file and a `models/` folder. See [Workspace Configuration](#workspace-configuration-core_accelerateglobal_settingsyaml).
 
 ---
 
@@ -124,7 +131,7 @@ biontoolkit diagram --model models/silver/CustomerConformed --open --drawio-path
 
 - `--output` — directory for the `.drawio` file (defaults to model directory)
 - `--open` — launch Draw.IO desktop app after generating
-- `--drawio-path` — path to Draw.IO executable (overrides workspace global setting)
+- `--drawio-path` — path to Draw.IO executable (the workspace `drawio_executable_path` setting is currently not applied, a known bug, so pass this flag)
 
 ---
 
@@ -138,8 +145,10 @@ biontoolkit update-docs --output /path/to/project
 Copies bundled documentation and the `biontoolkit` Agent Skill into the target repository:
 
 - `.github/copilot-instructions.md` — read automatically by GitHub Copilot
-- `.github/developer-instructions.md` — human operator guide with prompting tips and workflows
-- `.github/jdbc-driver-setup.md` — JDBC driver installation guide for SQL database sources
+- `bion_user_docs/developer-instructions.md` — human operator guide with prompting tips and workflows
+- `bion_user_docs/jdbc-driver-setup.md` — JDBC driver installation guide for SQL database sources
+- `bion_user_docs/surrogate-and-foreign-keys.md` — how surrogate keys, hashed foreign keys and
+  integer keys are computed, and why a foreign key may not match its dimension
 - `CLAUDE.md` (repo root) — read automatically by Claude Code
 - `.claude/skills/biontoolkit/` (`SKILL.md` + this reference file) — the full CLI/YAML
   reference, loaded on demand by Claude Code and by GitHub Copilot in VS Code (both read
@@ -157,16 +166,32 @@ Run this after upgrading biontoolkit to keep all documentation files and the ski
 |----------|---------|-------|
 | `DATABRICKS_HOST` | `deploy`, `import databricks-query` | Workspace URL, e.g. `https://adb-123.azuredatabricks.net` |
 | `DATABRICKS_TOKEN` | `deploy`, `import databricks-query` | PAT — never store in YAML |
-| `<ENV:VARNAME>` in YAML paths | `deploy` | Substituted at deploy time from the environment |
+| `REPO_ROOT` (your choice of name) | `deploy`, `generate` | Recommended variable for `<ENV:REPO_ROOT>` deployment paths (below). You set it; biontoolkit never does |
+| `<ENV:VARNAME>` in YAML paths | `deploy`, `generate` | Substituted at deploy/generate time from the **local** OS environment. Supported only in deployment paths (`local_*`/`remote_*`), `source.path_template` and bundle paths; **not** in `destination.dest_storage_account` or any other field that ends up in generated SQL |
 
-Example path token usage in `settings.yaml`:
+Example path token usage in `settings.yaml` (the section is `deployment:`, nested under `settings:`; a `deploy:` key is silently ignored):
 ```yaml
-deploy:
-  local_process_path: "<ENV:REPO_ROOT>/notebooks/silver/tables"
-  local_dependency_path: "<ENV:REPO_ROOT>/notebooks/silver/common"
+settings:
+  deployment:
+    local_process_path: "<ENV:REPO_ROOT>/notebooks/silver/process"
+    local_dependency_path: "<ENV:REPO_ROOT>/notebooks/silver/shared"
 ```
 
-> **Note:** `<ENV:...>` tokens only affect **where files are written** on the developer's machine. They are never baked into the generated notebooks — the generator strips the token prefix when computing the relative path offset between `local_process_path` and `local_dependency_path`.
+**Recommended: `<ENV:REPO_ROOT>/...` for local deploy paths.** One committed `settings.yaml` then works on every clone (each developer's checkout lives somewhere different) and in CI, with no per-machine edits. A plain relative path (e.g. `notebooks/silver/process`) is resolved against the **current working directory at deploy time**, not the model folder, so the result depends on where you run `biontoolkit deploy`.
+
+**Setting `REPO_ROOT`** (value = absolute path of your repo checkout; forward slashes are fine on Windows):
+
+| Where | How |
+|-------|-----|
+| PowerShell (this session) | `$env:REPO_ROOT = "C:/src/my-repo"` |
+| Windows, persistent | `setx REPO_ROOT "C:\src\my-repo"` — takes effect only in **new** terminals (and a restarted VS Code) |
+| bash / zsh | `export REPO_ROOT=/home/me/my-repo` (add to your shell profile to persist) |
+| VS Code integrated terminal | `terminal.integrated.env.windows` / `.linux` / `.osx` setting: `{"REPO_ROOT": "${workspaceFolder}"}` |
+| CI | A pipeline/job variable, e.g. `REPO_ROOT: $(Build.SourcesDirectory)` (Azure DevOps) or `env: REPO_ROOT: ${{ github.workspace }}` (GitHub Actions) |
+
+**Unset variable = error.** If a token references a variable that is unset or empty, the command stops with `✗ <setting> references ENV variable(s) that are not set: ['REPO_ROOT'] ...` (exit 1) before writing anything. Deployment paths are checked only by `deploy`: `deployment.local_*` for `--target local`, `deployment.remote_*` for `--target api` (`generate` does not resolve deployment paths, so it runs fine with `REPO_ROOT` unset). `source.path_template` is checked by both `generate` and `deploy`. Bundle generation is the one exception: an unset token there is skipped with a `⚠` warning and never blocks classic generation (see *Databricks Asset Bundle (DAB) output*).
+
+> **Note:** In deployment paths, `<ENV:...>` tokens only affect **where files are written** on the developer's machine. They are never baked into the generated notebooks — the generator strips the token prefix when computing the relative path offset between `local_process_path` and `local_dependency_path`. Tokens are resolved only for deployment paths, `source.path_template` and bundle paths. They are **not** resolved in `destination.dest_storage_account` (or other `dest_*` storage fields): use a literal there, and set per-environment values under `environments.{env}.destination` (see *Environment Runtime Detection*). With `managed_tables: false`, `validate`/`generate` report an error if a token would end up in a table `LOCATION`.
 
 ---
 
@@ -205,10 +230,8 @@ settings:
     source_catalog: dev_catalog
     source_database: bronze
     file_type: parquet
-    file_extension: .parquet
     file_pattern: "Customer_*"
     per_table_subfolder: true
-    use_auto_loader: true
     use_iso_dated_folders: true
     iso_date_folder_format: yyyyMMddHHmmss
     iso_folder_name_as_effective_date: true
@@ -219,7 +242,7 @@ settings:
     dest_catalog: dev_catalog
     managed_tables: false
     dest_cloud_provider: azure
-    dest_storage_account: "<ENV:SILVER_STORAGE_ACCOUNT>"
+    dest_storage_account: devsilverstorage      # literal; <ENV:...> is not resolved here (use environments.{env}.destination for per-env values)
     dest_container: silver
     dest_folder_path: conformed
 
@@ -238,8 +261,8 @@ settings:
 
   deployment:
     artifact_layout: per_table       # per_table | parameterized | consolidated
-    local_process_path:    "<ENV:REPO_ROOT>/notebooks/silver/tables"   # local write path only
-    local_dependency_path: "<ENV:REPO_ROOT>/notebooks/silver/common"  # must share a common prefix with local_process_path
+    local_process_path:    "<ENV:REPO_ROOT>/notebooks/silver/process"   # local write path only
+    local_dependency_path: "<ENV:REPO_ROOT>/notebooks/silver/shared"  # must share a common prefix with local_process_path
 ```
 
 ---
@@ -251,6 +274,24 @@ differently from before. Regenerate and redeploy all notebooks (and `table_confi
 the parameterized layout) after upgrading; old and new notebooks must not be mixed.
 
 **Reload tables after changing `hash_function`, `global_null_key_replacement_function`, `int_key_hash_function`, or a source key column's data type:** values are converted to strings before hashing, so these changes alter the stored keys, and because tables merge on the surrogate key, unreloaded tables get duplicate rows. TIMESTAMP keys are converted using the cluster's `spark.sql.session.timeZone`, so keep it the same on every cluster that loads a table.
+
+### Unset `<ENV:VAR>` is now an error
+
+Previously an unset variable silently became `""` (only a logged warning), so `<ENV:REPO_ROOT>/notebooks/x` became `/notebooks/x` and `deploy` wrote at the drive root. Now `generate`/`deploy` exit 1 with a message naming the variable and the setting (`deployment.local_process_path`, `deployment.remote_dependency_path`, `source.path_template`, ...). Set the variable (see *Environment Variables*) or remove the token. Bundle output still degrades to a skip-with-warning. `init-model` scaffolds now write `<ENV:REPO_ROOT>/notebooks/<zone>/process` and `.../shared` instead of empty paths.
+
+### Runtime catalog / schema resolution — BREAKING (notebook layouts)
+
+Every generated notebook now has the environment config cell, and catalog / schema names come only from it (see [Environment Runtime Detection](#environment-runtime-detection--environments-block)). After upgrading:
+
+- Regenerate and redeploy **all** of a model's notebooks together. In the parameterized layout the `_cfg` JSON no longer carries `catalog`, `database`, `source_catalog` or `source_database`, so an old `ProcessTable` and new `table_configs` (or the reverse) do not work together.
+- Per-environment `source_catalog` / `source_database` now apply to table reads; before, the top-level `source` values were always used. Check each profile's source values.
+- An empty source catalog / schema (profile and top-level) now means the environment's destination catalog / schema.
+- Custom code that called `_env_subst(...)` must call `bion_subst(...)`.
+- `deploy --target api --env X` exits with an error when `X` is not a defined profile.
+
+Apart from the empty-source fallback, models without an `environments` block resolve to the same catalog, schema and path values as before.
+
+`table_query`, file patterns and `streaming_source_variable` now accept runtime catalog / schema tokens (`{catalog}`, `{source_catalog}`, `{source.<name>.catalog}`, ...); see [Runtime tokens and `source_refs`](#runtime-tokens-and-source_refs). A model that uses no tokens behaves the same; regenerate its notebooks as above. `<catalogname>` / `<schemaname>` in a file pattern are deprecated (`validate` warns): they now mean the runtime destination `{catalog}` / `{database}` of the active environment, where before they were the global values written in at generate time. Replace hardcoded catalog names in `table_query` with tokens (`validate` warns about them).
 
 ### Hash keys, integer keys and ChangeHash (0.5.58) — BREAKING
 
@@ -282,8 +323,11 @@ loaded after it.
   e.g. `s.CustomerKey AS foreign_SK_Customer_CustomerKey`. The values are cast to the
   dimension's key column types, an all-NULL reference hashes to one shared unknown-member
   key, and the `foreign_*` columns are dropped after hashing. A missing column fails the run
-  with an error naming it; a `foreign_table` that is not in the model, a fact without a
-  `table_query`, or a file-based source, fails validation. See [Foreign keys](#foreign-keys-hashed-fk-columns).
+  with an error naming it; a fact without a `table_query`, or a file-based source, fails
+  validation. A `foreign_table` naming a dimension table the model does not build (the table
+  itself is absent, inactive or `skip_on_build`; not a missing row in an existing dimension)
+  only warns: the FK and its integer key load as NULL until the dimension table is added
+  (then reload the table). See [Foreign keys](#foreign-keys-hashed-fk-columns).
   Stored FK values stay the same only if the old query delivered the dimension's single
   business key and its type is unchanged.
 - **`hash_int_conversion_function` is deprecated and ignored.** If your model sets it,
@@ -466,44 +510,44 @@ Controls where and how raw data is read.
 | `source_type` | `file` \| `table` | `file` | Whether to read from raw files or existing Delta/Hive tables. |
 | `use_unity_catalog_volumes` | bool | `false` | Mount source via Unity Catalog Volumes path instead of `abfss://` or `s3://`. |
 | `volume_name` | string | `""` | Volume name when `use_unity_catalog_volumes: true`. |
-| `source_catalog` | string | `""` | Catalog containing the source database (table-based or volume path). |
-| `source_database` | string | `""` | Database/schema containing the source tables or volume. |
+| `source_catalog` | string | `""` | Catalog containing the source database (table-based or volume path). Empty = the destination catalog. In queries and patterns use the `{source_catalog}` token, not the name. |
+| `source_database` | string | `""` | Database/schema containing the source tables or volume. Empty = the destination schema. Token: `{source_database}`. |
+| `source_refs` | map | `{}` | Named extra sources, `{name: {catalog, database}}`, referenced as `{source.<name>.catalog}` / `{source.<name>.database}` in `table_query`, file patterns and `streaming_source_variable`; overridable per environment. See [Runtime tokens and `source_refs`](#runtime-tokens-and-source_refs). |
 | `storage_account` | string | `""` | Azure storage account name (file-based, `cloud_provider: azure`). |
 | `container` | string | `""` | Azure container (file-based, `cloud_provider: azure`). |
 | `folder_path` | string | `""` | Path within container or volume to the source data root. |
 | `s3_bucket` | string | `""` | S3 bucket name (file-based, `cloud_provider: aws`). |
 | `s3_folder_path` | string | `""` | S3 key prefix / folder path (file-based, `cloud_provider: aws`). |
-| `source_secret_scope` | string | `""` | Databricks secret scope holding storage credentials. |
+| `source_secret_scope` | string | `""` | Databricks secret scope name. **No effect:** it is assigned to a notebook variable, but the generated code never calls `dbutils.secrets.get`, so no credentials are read from it (`validate` warns when it is set). Configure storage access through Unity Catalog (external locations / volumes). |
 
 #### File structure
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `file_type` | `parquet` \| `csv` \| `json` | `parquet` | Source file format. |
-| `file_extension` | string | `""` | File extension including the dot, e.g. `.parquet`. Used in DDL comments. |
-| `file_pattern` | string | `""` | Glob pattern / filename prefix for the source files, applied as a path-suffix glob on `.load(...)`. Supports tokens: `<tablename>`, `<catalogname>`, `<schemaname>`. For generated notebooks, defaults to `<tablename>_*` when empty; for DLT, an empty pattern reads the whole folder (no filter). See [How `file_pattern` is applied](#how-file_pattern-is-applied). |
-| `file_pattern_is_regex` | bool | `false` | Declared flag indicating `file_pattern` is a regex. The generators currently apply `file_pattern` as a path-suffix glob, so use glob syntax (e.g. `Customer_*`). |
+| `file_extension` | string | `""` | File extension including the dot, e.g. `.parquet`. **No effect:** it is carried into the parameterized `table_configs` JSON, but nothing reads it there, and it is not used in DDL comments or anywhere else. Use `file_pattern` to filter files. |
+| `file_pattern` | string | `""` | Glob pattern / filename prefix for the source files, applied as a path-suffix glob on `.load(...)`. Supports `<tablename>` (generate time) and the runtime tokens `{catalog}`, `{database}`, `{source_catalog}`, `{source_database}`, `{source.<name>.catalog}`, `{source.<name>.database}`; `<catalogname>` / `<schemaname>` are deprecated aliases for `{catalog}` / `{database}`. For generated notebooks, defaults to `<tablename>_*` when empty; for DLT, an empty pattern reads the whole folder (no filter). See [How `file_pattern` is applied](#how-file_pattern-is-applied). |
+| `file_pattern_is_regex` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** `file_pattern` is always matched as a glob (`fnmatch` / path-suffix glob), so use glob syntax (e.g. `Customer_*`). Reserved: treat `file_pattern` as a regex. |
 | `per_table_subfolder` | bool | `false` | When `true`, appends `/{table_name}/` to the source path for each table. Combine with `file_pattern` to isolate by directory *and* filename. |
 | `folder_traversal_depth` | int | `1` | How many subdirectory levels to search for files. |
 | `source_force_string_types` | bool | `false` | Read all columns as STRING to prevent schema-inference type mismatches. |
-| `source_sanitize_column_names` | bool | `false` | Normalise source column names (strip special chars) at read time. |
+| `source_sanitize_column_names` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: normalise source column names (strip special chars) at read time. |
 | `source_most_recent_file_only` | bool | `false` | Sort files by modification time and load only the latest one. |
-| `source_most_recent_file_per_name` | bool | `false` | For each distinct filename stem, load only the most recent file. |
+| `source_most_recent_file_per_name` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: for each distinct filename stem, load only the most recent file. |
 
 #### How `file_pattern` is applied
 
-For **file-based** sources (`source_type: file`) the resolved `file_pattern` is appended to the source path as a glob suffix and passed to `.load(...)`. This applies to the standard `spark.read` notebook read, the Auto Loader (`spark.readStream` + `cloudFiles`) notebook read, and — **as of this version** — the **DLT / Lakeflow** generator, which now applies the same filter to *both* its Auto Loader streaming read and its non-streaming batch read. A shared-folder layout therefore no longer cross-scans other tables' files in DLT pipelines.
+For **file-based** sources (`source_type: file`) the resolved `file_pattern` is appended to the source path as a glob suffix and passed to `.load(...)`. This applies to the standard `spark.read` notebook read and to the **DLT / Lakeflow** generator, which applies the same filter to *both* its Auto Loader streaming read and its non-streaming batch read, so tables that share a folder do not scan each other's files.
 
-- **Resolution order:** per-table `source_file_pattern` (table YAML) → model-level `file_pattern`. For generated notebooks an unset pattern falls back to the `<tablename>_*` default; in **DLT** an unset pattern leaves the read **unfiltered** (whole folder), preserving existing behaviour.
-- **Tokens:** `<tablename>`, `<catalogname>`, `<schemaname>` are substituted at generation time (case-insensitive).
+- **Resolution order:** per-table `source_file_pattern` (table YAML) → model-level `file_pattern`. For generated notebooks an unset pattern falls back to the `<tablename>_*` default; in **DLT** an unset pattern leaves the read **unfiltered** (whole folder).
+- **Tokens:** `<tablename>` is replaced with the table name at generation time (case-insensitive). Catalog / schema tokens (`{catalog}`, `{database}`, `{source_catalog}`, `{source_database}`, `{source.<name>.catalog}`, `{source.<name>.database}`) are resolved **at runtime** for the active environment, in every notebook layout (including the parameterized `ProcessTable`) and in DLT; see [Runtime tokens and `source_refs`](#runtime-tokens-and-source_refs). Glob braces such as `{a,b}` are left unchanged. `<catalogname>` / `<schemaname>` are **deprecated** aliases for the runtime `{catalog}` / `{database}` (destination), not generation-time values; `validate` warns when a pattern uses them.
 - **`per_table_subfolder` vs `file_pattern`:** `per_table_subfolder: true` isolates each table by *directory* (`.../{table_name}/`); `file_pattern` filters by *filename* within a (possibly shared) folder. They are independent and can be **combined** — e.g. a per-table subfolder whose files are still named per source can be narrowed further with a pattern.
-- `file_pattern_is_regex` is a declared flag; generation applies `file_pattern` as a path-suffix glob, so use glob syntax (e.g. `Account_*`).
+- `file_pattern_is_regex` is not implemented (accepted but ignored; `validate` warns): `file_pattern` is always matched as a glob, so use glob syntax (e.g. `Account_*`).
 
 ```yaml
 settings:
   source:
     source_type: file
-    use_auto_loader: true
     file_pattern: "<tablename>_*"   # model-level default for every table
 # tables/Account.yaml
 settings:
@@ -536,13 +580,14 @@ settings:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `use_auto_loader` | bool | `false` | Use Databricks Auto Loader (`cloudFiles`) for incremental file ingestion. |
+| `use_auto_loader` | bool | `false` | **Not supported — leave `false`.** Every notebook layout (`per_table`, `consolidated`, `parameterized`) raises an error at generation when it is `true`, and DLT does not read it (DLT pipelines choose their own streaming read). For incremental file loads in notebooks use `use_high_watermark` with `high_watermark_file_level`. |
 | `use_high_watermark` | bool | `false` | Maintain a `HighWatermark` table and filter the source to only rows newer than the last run. |
 | `high_watermark_file_level` | bool | `true` | When `use_high_watermark: true`, track watermark by file path (lexicographic) rather than by column value. Set `false` for column-based watermark. With `use_iso_dated_folders: true` on a file source this enables ISO-folder HWM mode, which tracks the last processed folder instead (see [ISO-dated folders](#iso-dated-folders)). |
-| `process_one_file_per_run` | bool | `false` | Load exactly one file per run, advancing the watermark each execution. |
-| `loop_until_no_files_left` | bool | `false` | Repeat file loads until an iteration loads no new files. `per_table`: RunAllNotebooks runs the companion `<prefix><Table>_Loop` notebook; `parameterized`: RunAllNotebooks loops the ProcessTable call; `consolidated`: unsupported (warning). Stops on exit `no_files` or `files=0` (file-level HWM tables exit `success: rows_after=N files=<n>`, `n` = files loaded after the watermark filter). It can only make progress with `use_high_watermark` + `high_watermark_file_level`, or a `processing.post_run_notebook_path` that moves processed files; otherwise generation warns and every iteration reloads the same files. Without file-level HWM, each iteration first lists the source folder (honouring `file_pattern`) and exits `no_files` when nothing matches, so a post-run archive loop ends cleanly once the folder is drained. `source_most_recent_file_only` is ignored with file-level HWM. Ignored in ISO-folder HWM mode. |
+| `hwm_include_null_rows` | bool | `true` | Column-level HWM only (`use_high_watermark: true`, `high_watermark_file_level: false`; ignored by file-level and ISO-folder HWM). `NULL > watermark` is never true, so rows whose HWM column is `NULL` would be dropped as soon as a watermark exists, while `max()` ignores them and the watermark keeps advancing. With `true` (default) those rows are loaded on **every** run (they are re-read each time and re-enter the MERGE) and the run prints `[BION] <table>: N rows with NULL <col> included (re-read every run)` when N > 0. The count comes from the same aggregation that finds the max, so there is no extra scan. `NULL` never becomes the watermark: a batch of only NULL rows leaves the stored watermark untouched. With `false` they are excluded once a watermark exists (the pre-2026-11-05 behaviour) and the run prints `[BION] WARNING <table>: N rows with NULL <col> excluded (hwm_include_null_rows=false); they are never loaded`; counting them costs one extra scan per run. Re-read rows are no-ops only with `change_hash_enabled` (Type 1 without it updates them every run, so `Audit_ModifiedDateTime` changes). With `effective_dates_enabled` (SCD2) and no `change_hash_enabled`, every re-read NULL row would get a new version each run, so `validate` rejects that combination (key-only tables and `truncate_and_load` are exempt): enable `change_hash_enabled` or set this to `false`. |
+| `process_one_file_per_run` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: load exactly one file per run, advancing the watermark each execution. |
+| `loop_until_no_files_left` | bool | `false` | Repeat file loads until an iteration loads no new files. `per_table`: RunAllNotebooks runs the companion `<prefix><Table>_Loop` notebook; `parameterized`: RunAllNotebooks loops the ProcessTable call; `consolidated`: unsupported (warning). Stops on exit `no_files` or `files=0` (file-level HWM tables exit `success: rows_after=N files=<n>`, `n` = files loaded after the watermark filter). It can only make progress with `use_high_watermark` + `high_watermark_file_level`, or (`parameterized` only, the one layout that runs it) a `processing.post_run_notebook_path` that moves processed files; otherwise generation warns and every iteration reloads the same files. Without file-level HWM, each iteration first lists the source folder (honouring `file_pattern`) and exits `no_files` when nothing matches, so a post-run archive loop ends cleanly once the folder is drained. `source_most_recent_file_only` is ignored with file-level HWM. Ignored in ISO-folder HWM mode. |
 | `max_loop_iterations` | int | `100` | Maximum loop repetitions when `loop_until_no_files_left: true`; a warning is printed if reached without a stop signal. |
-| `overwrite_processed_files` | bool | `false` | Overwrite source files with a processed marker after a successful load. |
+| `overwrite_processed_files` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: overwrite source files with a processed marker after a successful load. |
 
 #### CSV options
 
@@ -552,14 +597,15 @@ settings:
 | `csv_quote_char` | string | `"` | Quote character surrounding fields that contain the delimiter. |
 | `csv_has_header` | bool | `true` | First row of each CSV file is a header row. |
 | `csv_rows_to_skip` | int | `0` | Number of non-header rows to skip at the start of each file. |
+| `csv_quote_escape_char` | string | `\` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: escape character for quotes inside quoted fields. |
 
 #### JSON options
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `json_multiline` | bool | `false` | Each JSON file contains a single multi-line JSON object (not newline-delimited). |
-| `json_auto_expand` | bool | `false` | Automatically flatten nested JSON objects into dot-separated columns. |
-| `json_level_delimiter` | string | `_` | Separator character used when flattening nested JSON keys. |
+| `json_auto_expand` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: automatically flatten nested JSON objects into separate columns. |
+| `json_level_delimiter` | string | `_` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: separator used when flattening nested JSON keys (with `json_auto_expand`). |
 
 ---
 
@@ -574,18 +620,23 @@ Controls where generated Delta tables are created and registered.
 | `target_database` | string | **required** | Database/schema within the catalog (e.g. `silver`). |
 | `managed_tables` | bool | `true` | When `true`, tables are Unity Catalog managed (no external storage path). Set to `false` for external/unmanaged tables. |
 | `dest_cloud_provider` | `azure` \| `aws` | `azure` | Destination storage cloud (used when `managed_tables: false`). |
-| `dest_storage_account` | string | `""` | Azure destination storage account. Supports `<ENV:VAR>` tokens. |
+| `dest_storage_account` | string | `""` | Azure destination storage account, used for the `LOCATION` of external tables (`managed_tables: false`). Must be a literal: `<ENV:VAR>` tokens are **not** resolved (validation error). Override per environment with `environments.{env}.destination.dest_storage_account`. |
 | `dest_container` | string | `""` | Azure destination container. |
 | `dest_folder_path` | string | `""` | Path prefix within the destination container/bucket. |
 | `dest_s3_bucket` | string | `""` | AWS destination S3 bucket (when `dest_cloud_provider: aws`). |
 | `dest_s3_folder_path` | string | `""` | AWS destination S3 key prefix. |
-| `dest_subfolder` | string | `""` | Additional subfolder appended to the destination path. |
-| `dest_secret_scope` | string | `""` | Databricks secret scope for destination storage credentials. |
-| `create_auto_view` | bool | `false` | Generate a `CREATE OR REPLACE VIEW` wrapping each target table. |
-| `add_primary_key_constraints` | bool | `false` | Emit `ALTER TABLE … ADD CONSTRAINT … PRIMARY KEY` DDL (Unity Catalog). |
-| `auto_schema_enabled` | bool | `false` | Allow the target schema to evolve automatically as columns are added. |
-| `view_only_option_enabled` | bool | `false` | Generate views instead of managed Delta tables for the whole model. |
-| `dest_catalog_suppress_create` | bool | `false` | Do not emit `CREATE CATALOG IF NOT EXISTS` DDL in `UpdateSchema`. |
+| `dest_subfolder` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: additional subfolder appended to the destination path. |
+| `use_dest_path_template` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: build the destination path from `dest_path_template`. |
+| `dest_path_template` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: destination path template used with `use_dest_path_template`. |
+| `dest_catalog_add_path` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `dest_catalog_path` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `dest_catalog_path_scope_key` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `dest_secret_scope` | string | `""` | Databricks secret scope name. **No effect:** it is assigned to a notebook variable, but the generated code never calls `dbutils.secrets.get`, so no credentials are read from it (`validate` warns when it is set). |
+| `create_auto_view` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: generate a `CREATE OR REPLACE VIEW` wrapping each target table. |
+| `add_primary_key_constraints` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: emit `ALTER TABLE … ADD CONSTRAINT … PRIMARY KEY` DDL (Unity Catalog). |
+| `auto_schema_enabled` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: allow the target schema to evolve automatically as columns are added. |
+| `view_only_option_enabled` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** No views are generated; tables are always created. |
+| `dest_catalog_suppress_create` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** Nothing emits `CREATE CATALOG`, so there is nothing to suppress; the catalog must already exist. |
 | `dest_database_suppress_create` | bool | `false` | Do not emit `CREATE SCHEMA IF NOT EXISTS` DDL in `UpdateSchema`. |
 
 ---
@@ -598,9 +649,9 @@ Feature flags that control which ETL capabilities are generated. All default to 
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `beginning_cells_enabled` | bool | `false` | Generate a `beginning_cell` stub at the start of each table notebook. Populated per table via `table.settings.beginning_cell`. |
-| `pre_query_cells_enabled` | bool | `false` | Generate a `pre_query_cell` stub before the MERGE. |
-| `end_cells_enabled` | bool | `false` | Generate an `end_cell` stub after MERGE, audit, and statistics. |
+| `beginning_cells_enabled` | bool | `false` | Generate a `beginning_cell` stub at the start of each table notebook. Populated per table via `table.settings.beginning_cell`. Ignored by the `parameterized` layout. |
+| `pre_query_cells_enabled` | bool | `false` | Generate a `pre_query_cell` stub before the MERGE. Ignored by the `parameterized` layout. |
+| `end_cells_enabled` | bool | `false` | Generate an `end_cell` stub after MERGE, audit, and statistics. Ignored by the `parameterized` layout. |
 
 #### Surrogate / hash keys
 
@@ -616,6 +667,10 @@ Feature flags that control which ETL capabilities are generated. All default to 
 | `int_key_hash_function` | string | `xxhash64(<stringvalue>)` | SparkSQL hash function template applied to the same concatenated source-key expression as `hash_function`, producing the BIGINT integer companion key. The integer key is always this function; when an int companion is generated, the concatenated pre-image is computed once into a scratch column (`__bion_hash_preimage`) shared by the binary and integer hashes, then dropped before the data reaches the target table. A foreign key's integer key hashes the original FK source value, so it equals the referenced dimension's integer surrogate key. |
 | `hash_int_conversion_function` | string | `` (empty) | **Deprecated and ignored.** The old `CONV(HEX(<binary key>), 16, 10)` derivation overflowed on 32-byte digests (every integer key collapsed to one value, or `ARITHMETIC_OVERFLOW` under ANSI) and has been retired. Existing YAML that sets it still validates, but a warning is printed at generation time and the integer key is `int_key_hash_function`. Remove it from `settings.yaml`; integer key values change versus the old path. |
 | `int_key_identifier` | string | `_Id` | Suffix appended to a surrogate/foreign surrogate-key column's name to form its integer companion key's column name (e.g. `<SK>` → `<SK>_Id`). Blank means no integer keys are generated. |
+| `alternate_keys_enabled` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** No alternate-key processing exists; see also the column flag `alternate_key_group`. |
+| `alt_keys_remove_resolved` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `alt_keys_remove_with_flag` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `foreign_table_ss_key_prefix` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** Hashed FKs read `foreign_<FK column>_<dimension key>` source columns (see [Foreign keys](#foreign-keys-hashed-fk-columns)). |
 
 **Column auto-synthesis:** when `surrogate_keys_enabled: true`, you do not need to
 manually declare the surrogate key column or its integer companion column(s) — they
@@ -654,6 +709,7 @@ surrogate key or rename it.
 | `effective_dates_enabled` | bool | `false` | Generate SCD Type 2 logic. Each version is identified by its merge key plus `Audit_EffectiveDate`. A changed key expires the current row (`Audit_ExpiredDate` = the new effective date, `Audit_RowIsCurrent` = false) and inserts a new current version; a change arriving with the same effective date as the current version updates that version in place; with `change_hash_enabled` an unchanged key is left untouched. Only versions with an earlier effective date are expired, so re-running a batch is idempotent. With `not_in_source_deletes_enabled` the delete step runs as a second MERGE over the full source and touches CURRENT rows only. NULL merge-key values are not supported: the SCD2 merges and the legacy-row initialisation match keys with `=`, so a NULL key never matches its own history. |
 | `effective_dates_round_to_midnight` | bool | `false` | Truncate `Audit_EffectiveDate` to `00:00:00` when set from a timestamp source. |
 | `effective_dates_from_iso_folder` | bool | `false` | **Deprecated alias** of `source.iso_folder_name_as_effective_date`: when `true` it is ORed into that flag and a deprecation warning is printed. Use the `source` flag. |
+| `effective_dates_merge_source` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
 
 #### Change hash
 
@@ -667,6 +723,21 @@ surrogate key or rename it.
 |-----|------|---------|-------------|
 | `not_in_source_deletes_enabled` | bool | `false` | Treat the source as a full snapshot: target rows whose key is absent from the source are deleted (`WHEN NOT MATCHED BY SOURCE`). Type 1: a clause of the main MERGE. SCD2: a separate second MERGE over the full source that only touches CURRENT rows (expired history is never deleted or changed). The run fails if the source is empty (safety guard), except for a zero-row folder in ISO-folder HWM mode, which is a real empty snapshot. Rejected together with `use_high_watermark` (a filtered source is not a snapshot), except in ISO-folder HWM mode. |
 | `hard_deletes` | bool | `true` | When `not_in_source_deletes_enabled: true`: `true` = DELETE the row (SCD2: the current row only), `false` = soft delete. SCD2 (`effective_dates_enabled: true`): the current row gets `Audit_RowIsCurrent = false` and `Audit_ExpiredDate` = the batch's effective date. Non-SCD2: the table gets an `Audit_IsDeleted BOOLEAN` column; a key missing from the source is flagged `true` once (with `Audit_ModifiedDateTime` updated), a key that reappears is set back to `false` even if its `ChangeHash` is unchanged, and inserts write `false`. NULL (rows written before the column existed) means not deleted, so filter with `coalesce(Audit_IsDeleted, false) = false` to hide deleted rows. The flag is not applied with `truncate_and_load` or in DLT pipelines. See [System-injected audit columns](#system-injected-audit-columns). |
+| `custom_delete_query` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+
+#### DLT streaming AUTO CDC output (`streaming_persist_source: true` or `effective_dates_enabled: true`)
+
+Each table generates: a `{table}_cdc_source` temporary view (source read, renames, expressions, surrogate / foreign keys, `ChangeHash`, `Audit_CreatedDateTime` / `Audit_ModifiedDateTime`, preceded by the `__bion_sequence_by` capture), then `create_streaming_table` (with `table_properties`), then `create_auto_cdc_flow` with `column_list` (exactly the declared columns plus generated keys, `ChangeHash` and the audit timestamps; control columns such as `_source_*`, `__bion_*` and the source's own `Audit_ModifiedDateTime` never reach the target), `ignore_null_updates`, `apply_as_deletes`, `apply_as_truncates` (SCD1 only) and, for SCD2, `track_history_except_column_list` (surrogate keys, integer keys, `ChangeHash` and every `Audit_*` column are always excluded) or `track_history_column_list`. Expectations are decorators on the source view (event-log metrics carry the **view** name); with `dlt_quarantine_enabled` the flow reads `{table}_cdc_valid` and `quarantine_{table}` reads the unvalidated `{table}_cdc_source`. The surrogate key hashes the source key columns only, so every SCD2 version of a key carries the same key.
+
+SCD2 history columns are engine-maintained `__START_AT` / `__END_AT` (the sequence value, not a processing date). Mapping to the notebook `Audit_*` convention:
+
+| Notebook column | DLT equivalent |
+|---|---|
+| `Audit_EffectiveDate` | `__START_AT` |
+| `Audit_ExpiredDate` (`9999-12-31` when current) | `COALESCE(__END_AT, <max date>)` (`NULL` while current) |
+| `Audit_RowIsCurrent` | `__END_AT IS NULL` |
+
+On SCD1 the flow overwrites every column on update, so `Audit_CreatedDateTime` holds the time of the **last** write, not the first. `streaming_cdc_delete_expression` / `dlt_cdc_truncate_expression` run on the CDC source view **after** source renames, so they must use declared (target) column names, never a renamed column's `source_name` (`validate` warns on a table-based source). With a file-based source an undeclared column they reference (e.g. `Operation`) is carried through the projection automatically and never reaches the target. Delete / truncate rows are exempt from expectations: every expectation is generated as `(<delete or truncate predicate>) OR (<your expression>)` on the CDC views (and quarantine never captures them), so a tombstone with NULL non-key columns is applied instead of dropped or failing the pipeline. CDF sources use `_source_change_type = 'delete'` as the delete predicate.
 
 #### Data quality expectations
 
@@ -684,9 +755,12 @@ surrogate key or rename it.
 | `optimize_enabled` | bool | `true` | Append an `OPTIMIZE` (and `ZORDER BY` where applicable) command after each run. |
 | `table_statistics_enabled` | bool | `true` | Write row-count and run-timestamp to `Audit_RuntimeTableLog` after each MERGE. |
 | `infer_missing_records_enabled` | bool | `false` | Infer dimension rows for foreign keys that have no dimension row (a table-level `infer_missing_records` overrides it). Each fact notebook stages, per hashed FK, the dimension SK, integer key and business keys (from the `foreign_*` columns) of keys missing from the dimension into `<Dimension>_InferStage` (created by `UpdateSchema`); the shared `InferMissingRows` notebook, run by `RunAllNotebooks` after every table notebook has finished, inserts them (SK, int key when both fact FK and dimension have one, business keys, SCD2 born-current columns) and clears the stage. FKs with an `expression` get an SK-only row; an all-NULL reference becomes the unknown member. Skipped with a warning: dimensions outside the model, the built-in date table, pass-through SKs, dimensions without a generated SK. Not supported in DLT / streaming (warning). Dimensions that receive inferred rows carry `Audit_IsInferred` (see System-injected audit columns): inferred rows are inserted with it `true`, real source data sets it back to `false`, and not-in-source deletes skip inferred rows. |
-| `truncate_and_load` | bool | `false` | Truncate the target table before each load instead of performing a MERGE. With file-level HWM (`use_high_watermark` + `high_watermark_file_level`, non-ISO) the truncate is skipped on a run that loads no new files (every file is already past the watermark), so an empty incremental batch, including the final iteration of `loop_until_no_files_left`, never empties the table. Without file-level HWM an empty source still truncates (reload as empty); ISO-folder mode truncates per folder snapshot. |
+| `truncate_and_load` | bool | `false` | Truncate the target table before each load instead of performing a MERGE. With file-level HWM (`use_high_watermark` + `high_watermark_file_level`, non-ISO) the truncate is skipped on a run that loads no new files (every file is already past the watermark), so an empty incremental batch, including the final iteration of `loop_until_no_files_left`, never empties the table. Without file-level HWM an empty source still truncates (reload as empty); ISO-folder mode truncates per folder snapshot. With column-level HWM the table is replaced by the incremental batch, which now also holds every NULL-watermark row (`hwm_include_null_rows`), and an empty batch still truncates. |
 | `dedup_source_enabled` | bool | `false` | Deduplicate `source_df` by merge key(s) before the MERGE runs. Prevents `DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE` when the source extract contains duplicate rows. Can be overridden per table using `dedup_source_enabled` in the table YAML. |
 | `dedup_source_recency_column` | string | `""` | Column used to determine the most-recent row when deduplicating (e.g. `SystemModstamp`, `ModifiedDate`). Uses `Window.partitionBy(*merge_keys).orderBy(col.desc_nulls_last())` — most-recent row is kept. When empty, falls back to `dropDuplicates(merge_keys)` which is non-deterministic but safe. Ignored when `dedup_source_enabled` is `false` or `truncate_and_load` is `true`. Can be overridden per table using `dedup_source_recency_column` in the table YAML. |
+| `schema_updates_enabled` | bool | `true` | **Not implemented — accepted but ignored (`validate` warns).** Missing framework columns are back-filled regardless (see [Upgrade notes](#upgrade-notes)). |
+| `use_legacy_schema_evolution` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `enable_schema_updates_with_column_ids` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
 
 #### Spark / Delta config
 
@@ -694,8 +768,8 @@ surrogate key or rename it.
 |-----|------|---------|-------------|
 | `ansi_mode` | bool | `false` | Emit `SET spark.sql.ansi.enabled = true` at the start of each notebook. |
 | `add_grave_accent` | bool | `false` | Wrap column names in backticks in generated SQL to handle reserved words and special characters. |
-| `change_data_feed_enabled` | bool | `false` | Emit `delta.enableChangeDataFeed = true` in table properties DDL. |
-| `delta_auto_optimize_write` | bool | `false` | Emit `delta.autoOptimize.optimizeWrite = true` in table properties DDL. |
+| `change_data_feed_enabled` | bool | `false` | Emit `delta.enableChangeDataFeed = true` in the table properties. **DLT only**; the notebook layouts ignore it. |
+| `delta_auto_optimize_write` | bool | `false` | Emit a session `SET spark.databricks.delta.properties.defaults.autoOptimize.optimizeWrite = true` at the start of the notebook (not a table property). **`per_table` and `consolidated` only**; ignored by `parameterized` and DLT. |
 
 #### Streaming (DLT)
 
@@ -703,30 +777,48 @@ surrogate key or rename it.
 |-----|------|---------|-------------|
 | `streaming_enabled` | bool | `false` | Generate a Delta Live Tables (DLT) pipeline file instead of standard notebooks. Takes precedence over `artifact_type`. |
 | `streaming_persist_source` | bool | `false` | When `true`, the CDC path emits `create_streaming_table` + `create_auto_cdc_flow` as module-level calls (required for SCD1/SCD2 CDC pipelines). Automatically enabled when `effective_dates_enabled: true`. |
-| `streaming_use_cdf_source` | bool | `false` | **TABLE_BASED sources only.** When `true`, the CDC path emits an intermediate `@dp.view` that reads the source Delta table via Change Data Feed (`readChangeFeed: true`), filters out `update_preimage` rows, and renames the CDF metadata columns to `_source_change_type`, `_source_commit_version`, `_source_commit_timestamp`. `create_auto_cdc_flow` then sources from this view, with `sequence_by=F.col("_source_commit_timestamp")` and `apply_as_deletes=F.expr("_source_change_type = 'delete'")` overriding any configured `streaming_sequence_column`/`streaming_cdc_delete_expression`. Requires the source Delta table to have CDF enabled. Ignored (with a WARNING comment) for FILE_BASED sources. |
-| `dlt_quarantine_enabled` | bool | `False` | When `True` (requires `expectations_enabled: true`): for each non-CDC `@dp.table`, also emit a companion `quarantine_{TableName}` `@dp.table` reading from an intermediate `@dp.view`. Activated by `write_and_audit` or `audit_only` expectations (not `drop`). The quarantine table captures rows where at least one of those expressions failed, using the inverted expression `NOT((expr1) AND (expr2))`. CDC path (`streaming_persist_source: true`) is excluded. See [Expectation actions — DLT path](#expectation-actions) below. |
+| `streaming_use_cdf_source` | bool | `false` | **TABLE_BASED sources only.** When `true`, the CDC path emits an intermediate `@dp.temporary_view` that reads the source Delta table via Change Data Feed (`readChangeFeed: true`), filters out `update_preimage` rows, and renames the CDF metadata columns to `_source_change_type`, `_source_commit_version`, `_source_commit_timestamp`. `create_auto_cdc_flow` then sources from this view, with `sequence_by=F.col("_source_commit_timestamp")` and `apply_as_deletes=F.expr("_source_change_type = 'delete'")` overriding any configured `streaming_sequence_column`/`streaming_cdc_delete_expression`. Requires the source Delta table to have CDF enabled. Ignored (with a WARNING comment) for FILE_BASED sources. |
+| `streaming_sequence_column` | string | `""` | Column used as `sequence_by` in `create_auto_cdc_flow` (blank = `Audit_ModifiedDateTime`). Accepts a **comma-separated list** (`LoadTs, Lsn`) for a struct sequence (ties broken by field order); a struct makes SCD2 `__START_AT` / `__END_AT` structs. `validate`: a name that matches a declared column (by `name` or `source_name`) must be active and orderable (not BINARY / ARRAY / MAP / STRUCT; error); an undeclared name is a warning (checked at pipeline start); empty or duplicate entries are errors. Ignored (warning) with `streaming_use_cdf_source` and on non-CDC / snapshot paths. The generated source view validates the column(s) exist (runtime `ValueError` naming this setting) and copies them into the reserved scratch column `__bion_sequence_by` (a struct for several columns) **before** renames and audit-column injection, so the sequence is the source value and never the processing time. The flow always says `sequence_by=F.col("__bion_sequence_by")`; the scratch column never reaches the target. |
+| `streaming_cdc_delete_expression` | string | `""` | SparkSQL boolean expression passed as `apply_as_deletes` to `create_auto_cdc_flow` (used with `streaming_include_delete_expression: true`). |
+| `streaming_include_delete_expression` | bool | `false` | Emit `apply_as_deletes` from `streaming_cdc_delete_expression` on the CDC path. |
+| `streaming_source_variable` | string | `""` | DLT, table-based sources only. Overrides the source table name the pipeline reads (`spark.readStream.table(...)` / the AUTO CDC source) for every table of the model; empty = `{source_catalog}.{source_database}.<Table>`. Resolved at runtime with the catalog / schema tokens, e.g. `"{source.crm.catalog}.{source.crm.database}.CustomerChanges"`; never write a catalog name here. See [Runtime tokens and `source_refs`](#runtime-tokens-and-source_refs). |
+| `dlt_cdc_ignore_null_updates` | bool | `false` | `ignore_null_updates=True` on `create_auto_cdc_flow` (streaming CDC only; warning "ignored" on snapshot, append and notebook paths). Emitted by the generator. |
+| `dlt_cdc_truncate_expression` | string | `""` | SparkSQL boolean expression for `apply_as_truncates` (streaming CDC **SCD1** only). **`validate` error with `effective_dates_enabled`** (Databricks does not support truncates for SCD2); warning "ignored" on other paths. Emitted by the generator. |
+| `dlt_batch_target` | `materialized_view` \| `auto_cdc_snapshot` | `materialized_view` | Batch (`streaming_enabled: false`) DLT target for SCD1 tables: a materialized view, or an AUTO CDC snapshot flow (`create_auto_cdc_from_snapshot_flow`). SCD2 (`effective_dates_enabled`) on batch DLT always needs the snapshot flow. Unknown value is a `validate` error. **A snapshot flow always deletes (SCD1) or closes (SCD2) keys missing from the source snapshot, so `validate` requires `not_in_source_deletes_enabled: true` for any snapshot table (error otherwise).** **Snapshot output shape:** a `{table}_snapshot_source` temporary view (the full transform stack, **no** `Audit_CreatedDateTime` / `Audit_ModifiedDateTime` - a per-row timestamp would rewrite every row every run - ending in a `select` of exactly the target columns, because snapshot flows have no `column_list`), `create_streaming_table(table_properties)` and `create_auto_cdc_from_snapshot_flow(keys, stored_as_scd_type, track_history_*)`. Expectations sit on the view (never on the flow); with `dlt_quarantine_enabled` they move to a `{table}_snapshot_valid` view and a quarantine materialized view reads the unvalidated source view. SCD2 `__START_AT` / `__END_AT` carry the snapshot version (not a processing date); the source must be a FULL snapshot every run. Type 4 columns on a snapshot table are a `validate` error. `validate` warns when a column expression on a snapshot table is non-deterministic (`current_timestamp()`, `uuid()`, `rand()`, ...): SCD1 rewrites every row each run and SCD2 versions every run unless the column is `Audit_`-prefixed or listed in `track_history_except_columns`; it also warns that `use_high_watermark` and `table_query` are ignored on snapshot tables. The snapshot flow with a temporary-view source is not yet verified on a live workspace (fallback: a function source returning `(df, version)`). |
+| `dlt_quarantine_enabled` | bool | `False` | When `True` (requires `expectations_enabled: true`): for each table, also emit a companion `quarantine_{TableName}` table (`@dp.table` for streaming, `@dp.materialized_view` for batch) reading from an intermediate `@dp.temporary_view`. On the AUTO CDC path (see below) the quarantine table reads the unvalidated `{table}_cdc_source` view and the flow reads `{table}_cdc_valid`. Activated by `write_and_audit` or `audit_only` expectations (not `drop`). The quarantine table captures rows where at least one of those expressions failed, using the inverted expression `NOT((expr1) AND (expr2))`. Quarantine rows on the CDC path are change events, not target rows. See [Expectation actions — DLT path](#expectation-actions) below. |
+
+> **Settings DLT ignores:** the DLT / Lakeflow generator does not read the CSV/JSON reader options (`csv_*`, `json_*`), `folder_traversal_depth`, `use_unity_catalog_volumes`, `use_auto_loader`, `managed_tables` or the `dest_*` storage settings (no external `LOCATION`), `vacuum_*`, `optimize_enabled`, `table_statistics_enabled`, `truncate_and_load`, `dedup_source_*` or `ansi_mode`. It also ignores `model_beginning_cell` / `model_end_cell`. Set them only for the notebook layouts.
 
 #### Parameterized notebook orchestration
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `parallel_notebook_workers` | int | `4` | Number of threads in the `ThreadPoolExecutor` that `RunAllNotebooks` uses to run table notebooks in parallel, in every `artifact_layout`. Set under `processing:`. Increase for models with many tables; `1` runs tables one at a time. |
-| `notebook_run_timeout` | int | `3600` | Per-table timeout in seconds that `RunAllNotebooks` passes to `dbutils.notebook.run()`, in every `artifact_layout`; `0` = no timeout. Set under `processing:`. Tables in ISO-folder HWM mode are run by RunAllNotebooks with `0` (the driver can span many folders), and each per-folder child run uses this value (`0` is honoured there too). |
+| `parallel_notebook_workers` | int | `4` | Number of threads in the `ThreadPoolExecutor` that `RunAllNotebooks` uses to run table notebooks in parallel, in `per_table` and `parameterized` layouts (`consolidated` runs its single notebook once, so it has no effect there). Set under `processing:`. Increase for models with many tables; `1` runs tables one at a time. |
+| `notebook_run_timeout` | int | `3600` | Per-table timeout in seconds that `RunAllNotebooks` passes to `dbutils.notebook.run()`, in every `artifact_layout`; `0` = no timeout. In `consolidated`, RunAllNotebooks calls the single model notebook once, which runs every table, so the timeout is this value times the number of active tables in the model (`skip_on_build` / `include_in_workflow: false` do not exclude a table from the consolidated notebook; generation warns). Set under `processing:`. In `per_table` and `parameterized`, tables in ISO-folder HWM mode are run by RunAllNotebooks with `0` (the driver can span many folders), and each per-folder child run uses this value (`0` is honoured there too). |
 | `metadata_json_files_enabled` | bool | `false` | When `true` (and `artifact_layout: parameterized`), the generator writes a `{table_name}_config.json` file to the dependency folder for each table. `RunAllNotebooks` reads these files at runtime using `open('/Workspace{dep_path}/{table_name}_config.json')` instead of using the JSON strings embedded inline. When `false` (default), config is embedded in `RunAllNotebooks` at generation time. See [Metadata JSON files](#metadata-json-files-parameterized-layout) below. |
 
 #### Code generation
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `settings_dump_enabled` | bool | `false` | Inject a cell that prints the full resolved `_cfg` dict at runtime — useful for debugging generated config. |
-| `include_debug_cells` | bool | `false` | Inject additional diagnostic cells (counts, schema prints) throughout the notebook. |
-| `delete_table_data_in_debug_mode` | bool | `false` | When **both** this and `include_debug_cells` are `true`, injects a debug cell that runs `DROP TABLE IF EXISTS` on the destination table before processing begins. Intended for dev reset workflows only — never enable in production. |
-| `explicit_casting_enabled` | bool | `false` | Wrap every non-expression, non-surrogate source column in `CAST(col AS type)` in the MERGE USING clause. Forces type errors to raise immediately rather than silently producing nulls. |
+| `settings_dump_enabled` | bool | `false` | **`per_table` layout only.** Inject a cell that prints five settings values fixed at generation time (catalog, database, table, source type, cloud). It does not print the resolved runtime config (`_cfg` or environment-resolved values). |
+| `include_debug_cells` | bool | `false` | Adds no diagnostic cells. Its only effect is enabling `delete_table_data_in_debug_mode`, and only in the `parameterized` layout. |
+| `delete_table_data_in_debug_mode` | bool | `false` | **`parameterized` layout only.** When **both** this and `include_debug_cells` are `true`, injects a debug cell that runs `DROP TABLE IF EXISTS` on the destination table before processing begins. Intended for dev reset workflows only — never enable in production. |
+| `explicit_casting_enabled` | bool | `false` | **`parameterized` layout and DLT only**; ignored by `per_table` and `consolidated`. Wrap every non-expression, non-surrogate source column in `CAST(col AS type)` in the MERGE USING clause. Forces type errors to raise immediately rather than silently producing nulls. |
 | `global_string_null_replace_enabled` | bool | `false` | **File-based sources without a `table_query` only.** Wrap each string column (`data_type` `STRING`, `VARCHAR`, `CHAR` or `TEXT`, including a column with no `data_type`) in `global_string_null_replace_function` in the generated SELECT, aliased back to the column name. All other types are left as is. Columns with an `expression`, and columns cast by `source_force_string_types`, are not wrapped. |
 | `global_string_null_replace_function` | string | `COALESCE(<value>, '')` | Template used by `global_string_null_replace_enabled`; `<value>` receives the source column. |
-| `pre_run_notebook_path` | string | `""` | Databricks workspace path to a notebook that runs **before** table processing begins (via `dbutils.notebook.run(path, timeout_seconds=0)`). Empty string = disabled. |
-| `post_run_notebook_path` | string | `""` | Databricks workspace path to a notebook that runs **after** all processing, OPTIMIZE, and VACUUM steps (via `dbutils.notebook.run(path, timeout_seconds=0)`). Empty string = disabled. |
-| `add_batch_notebooks` | bool | `false` | Generate batch wrapper notebooks that group table notebooks into numbered batches for sequential execution. |
+| `pre_run_notebook_path` | string | `""` | **`parameterized` layout only**, and run once **per table** (not once per model). Databricks workspace path to a notebook that runs **before** the table's processing begins (via `dbutils.notebook.run(path, timeout_seconds=0)`). Empty string = disabled. |
+| `post_run_notebook_path` | string | `""` | **`parameterized` layout only**, and run once **per table** (not once per model). Databricks workspace path to a notebook that runs **after** the table's processing, OPTIMIZE, and VACUUM steps (via `dbutils.notebook.run(path, timeout_seconds=0)`). Empty string = disabled. |
+| `add_batch_notebooks` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** No batch notebooks are generated. Reserved: batch wrapper notebooks that group table notebooks into numbered batches for sequential execution. |
+| `table_name_prefix` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** Only `notebook_name_prefix` (prefix for generated notebook file names) works. |
+| `use_variables_for_db_and_table_names` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `apply_expressions_first` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `allow_optional_python_promotion` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `check_for_user_section_updates` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `workflow_capture_job_ids` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `silver_audit_hwm_column_enabled` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `silver_audit_hwm_column_name` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** |
+| `silver_to_gold_audit_hwm_column_name` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** |
 
 ---
 
@@ -745,7 +837,7 @@ These columns are excluded from `ChangeHash` computation (along with all other `
 - InferMissingRows inserts the row with `Audit_IsInferred = true`. The dimension MERGE overwrites the row when real source data arrives and sets the flag to `false`, even when `change_hash_enabled` is off or the hash is unchanged.
 - Not-in-source deletes (hard delete, soft-delete flag, SCD2 expire/delete) skip rows where `Audit_IsInferred` is true, so an inferred member survives until its real member arrives.
 - `Audit_IsUnknown BOOLEAN` is added with `Audit_IsInferred` (same dimensions, same rules; existing rows NULL, read as `false`). It marks the unknown-member row, the one whose business keys are all NULL. The fact notebook sets it when ALL of an FK's hashed `foreign_*` values are NULL (the expression-applied value when the dimension key has an `expression`, else raw; an FK with its own `expression` is never flagged); InferMissingRows writes it per surrogate key; the dimension's own load computes it from its source-key columns as the SK hash sees them (raw columns, before per-column `expression`s, for table-based sources), UpdateSchema back-fills existing rows once (`WHERE Audit_IsUnknown IS NULL`; `Audit_IsInferred` is not back-filled), so a real source row with all-NULL keys keeps it `true`. Not-in-source deletes (hard delete, soft-delete flag, SCD2 expire/delete) skip rows where it is `true`. It is a reserved column name on those dimensions (validation error) and is not part of `ChangeHash`.
-- Under SCD2 the real member overwrites the current inferred row in place (it keeps its effective date) instead of expiring it and inserting a second version. Type 4 history does not record the inferred-to-real transition.
+- Under SCD2 the real member overwrites the current inferred row in place (it keeps its effective date) instead of expiring it and inserting a second version. An inferred placeholder is never written to Type 4 history; the real member's values start its first history version.
 - Rows inferred by an earlier build have the flag NULL, so they are not protected and, under SCD2, are versioned as before.
 
 **Soft-delete flag (conditional).** `Audit_IsDeleted BOOLEAN` is added (after `Audit_ModifiedDateTime`) only when `not_in_source_deletes_enabled: true`, `hard_deletes: false` and `effective_dates_enabled: false`, and not with `truncate_and_load`; notebook layouts only. While it is active `Audit_IsDeleted` is a reserved column name (validation error); use `source_name` to read a source column of that name under a different name. A flagged row stays in the table: InferMissingRows treats it as an existing dimension member (no Unknown row is inserted for an FK pointing at it) and referential-integrity views still match it, so consumers that must hide deleted rows filter `coalesce(Audit_IsDeleted, false) = false`. TableStatistics `RowsDeleted` counts physical deletes only; soft deletes are counted in `RowsUpdated`. In the parameterized layout the `table_configs` JSON carries `soft_delete_flag` (and `key_only`, for tables with no non-key business columns), both defaulting to `false`.
@@ -758,28 +850,30 @@ Controls where generated notebooks are written and how they are deployed.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `artifact_type` | `notebook` \| `dlt` | `notebook` | Output format. `dlt` generates a Delta Live Tables pipeline file. `streaming_enabled: true` also selects DLT. |
+| `artifact_type` | `notebook` \| `dlt` | `notebook` | Output format. `dlt` generates a Delta Live Tables / Lakeflow pipeline file. `streaming_enabled: true` also selects DLT. Pipeline files use only the documented `pyspark.pipelines` API (`from pyspark import pipelines as dp`, DBR 15.4 LTS+): `@dp.table` (streaming tables), `@dp.materialized_view` (batch tables), `@dp.temporary_view` (intermediate views), `dp.create_streaming_table` + `dp.create_auto_cdc_flow` / `dp.create_auto_cdc_from_snapshot_flow` (AUTO CDC), and `spark.readStream.table` / `spark.read.table` for in-pipeline reads. |
 | `artifact_layout` | `per_table` \| `parameterized` \| `consolidated` | `per_table` | Controls how notebooks are structured — see comparison below. **Notebook path only**; ignored for DLT. |
-| `dlt_layout` | `consolidated` \| `per_table` | `consolidated` | **DLT path only** (`artifact_type: dlt` or `streaming_enabled: true`); ignored on the notebook path. `consolidated` (default) emits a single `{ModelName}_pipeline.py` containing every `@dlt.table`; `per_table` emits one self-contained `{TableName}.py` per active table. Any unknown/unset value falls back to `consolidated`. The resulting pipeline DAG is **identical** either way — the DLT runtime globs the pipeline source root and registers every `@dlt.table` regardless of file count, so this is an authoring/maintainability choice only. |
-| `dlt_import_style` | `lakeflow` \| `legacy` | `lakeflow` | **DLT path only**; ignored on the notebook path. `lakeflow` (default): emits `from pyspark import pipelines as dp` and uses `@dp.table`, `dp.read_stream`, etc. (requires DBR 15.4 LTS+). `legacy`: emits `import dlt` and uses `@dlt.table`, `dlt.read_stream`, etc. (compatible with all DLT-capable runtimes). Any unrecognised value falls back to `lakeflow`. |
-| `local_deployment_enabled` | bool | `true` | Write generated files to `local_process_path` / `local_dependency_path`. |
-| `local_process_path` | string | `""` | **Local output path** where table notebooks are written on the developer's machine. Supports `<ENV:VAR>` tokens (e.g. `<ENV:REPO_ROOT>/notebooks/silver/tables`). This path is **never baked into generated notebooks** — only the relative offset between `local_process_path` and `local_dependency_path` is used at runtime. Both paths must share a common prefix (or common `<ENV:...>` prefix) so the generator can compute a correct relative `_proc_offset` such as `../tables`. |
+| `dlt_layout` | `consolidated` \| `per_table` | `consolidated` | **DLT path only** (`artifact_type: dlt` or `streaming_enabled: true`); ignored on the notebook path. `consolidated` (default) emits a single `{ModelName}_pipeline.py` containing every table definition; `per_table` emits one self-contained `{TableName}.py` per active table. Any unknown/unset value falls back to `consolidated`. The resulting pipeline DAG is **identical** either way — the pipeline registers every table definition regardless of file count, so this is an authoring/maintainability choice only. |
+| `local_deployment_enabled` | bool | `true` | **Not implemented — accepted but ignored (`validate` warns).** The deploy target comes only from `deploy --target local\|api`. |
+| `local_process_path` | string | `""` | **Local output path** where table notebooks are written on the developer's machine. Supports `<ENV:VAR>` tokens (e.g. `<ENV:REPO_ROOT>/notebooks/silver/process`). This path is **never baked into generated notebooks** — only the relative offset between `local_process_path` and `local_dependency_path` is used at runtime. Both paths must share a common prefix (or common `<ENV:...>` prefix) so the generator can compute a correct relative `_proc_offset` such as `../process`. |
 | `local_dependency_path` | string | `""` | **Local output path** where shared notebooks (`RunAllNotebooks`, `Functions`, `UpdateSchema`) are written. Must share a common prefix with `local_process_path`. Supports `<ENV:VAR>` tokens. Never used at Databricks runtime — all paths in deployed notebooks are fully relative. |
-| `api_deployment_enabled` | bool | `false` | Deploy to Databricks via REST API in addition to local write. |
+| `api_deployment_enabled` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** The deploy target comes only from `deploy --target local\|api`; there is no combined local + API deploy. |
 | `databricks_workspace_url` | string | `""` | Databricks workspace URL for API deployment (e.g. `https://adb-123.azuredatabricks.net`). |
 | `remote_process_path` | string | `""` | Workspace path for table notebooks on Databricks (e.g. `/Users/you@company.com/project/silver/notebooks`). Required for API deployment. |
-| `remote_dependency_path` | string | `""` | Workspace path for shared notebooks on Databricks. Required for **API deployment** (`api_deployment_enabled: true`). Not required for runtime execution — when `metadata_json_files_enabled: true`, `RunAllNotebooks` resolves `dep_path` from its own workspace location at runtime, so no absolute path config is needed. |
+| `remote_dependency_path` | string | `""` | Workspace path for shared notebooks on Databricks. Required for **API deployment** (`deploy --target api`). Not required for runtime execution — when `metadata_json_files_enabled: true`, `RunAllNotebooks` resolves `dep_path` from its own workspace location at runtime, so no absolute path config is needed. |
 | `bundle_enabled` | bool | `false` | When `true`, `generate` and `deploy --target local` also produce a Databricks Asset Bundle — see [Databricks Asset Bundle (DAB) output](#databricks-asset-bundle-dab-output) below. Off by default (classic local deployment). `--bundle` on the CLI forces it on and `--classic` forces it off for a single run. |
-| `bundle_cluster_policy_id` | string | `""` | Databricks cluster policy ID applied to the compute block of generated bundle job/pipeline resources (`new_cluster: {policy_id: ...}` for the job resource, `clusters: [{label: default, policy_id: ...}]` for a DLT pipeline resource). When empty (default), no compute block is emitted and the resource runs on serverless compute. Only meaningful when `bundle_enabled: true`. |
+| `pipeline_serverless` | bool | `true` | DLT pipelines only. Run the Lakeflow pipeline on serverless compute. Sent explicitly as `serverless: true\|false` in the `deploy --target api` pipeline payload and in the generated bundle pipeline resource; no `clusters` block is emitted when serverless. A non-empty `bundle_cluster_policy_id` forces classic compute (`serverless: false`). |
+| `bundle_cluster_policy_id` | string | `""` | Databricks cluster policy ID for classic compute: the bundle job resource's `new_cluster: {policy_id: ...}` and, for a DLT pipeline (bundle resource and `deploy --target api`), `serverless: false` + `clusters: [{label: default, policy_id: ...}]`. When empty (default) DLT pipelines run serverless (unless `pipeline_serverless: false`) and no compute block is emitted for the job. |
 
-> **Shared env module (per-table + environments):** When `dlt_layout == "per_table"` and `model.settings.environments is not None`, a shared env module `{prefix}{ModelName}_env.py` is also emitted in `tables/` alongside the table files. It contains only the environment resolution code (no `@dlt.table` functions). Each per-table file replaces its inlined env cell with `from {prefix}{ModelName}_env import *`. The env module **MUST** be deployed together with the table files — deploying table files without the env module causes `ModuleNotFoundError` at pipeline startup. When `environments is None`, each table file remains self-contained; no env module is emitted.
+> **Pipeline registration (`deploy --target api`, DLT):** the pipeline is created or updated through the Pipelines REST API with `catalog` + `schema` (from `destination.dest_catalog` / `target_database`, or from the `--env` profile with field-level fallback to those; `target` is never sent) and `serverless` (see `pipeline_serverless`). `dlt_layout: consolidated` registers the single pipeline file; `per_table` registers **every** per-table notebook as a `notebook` library and sets the pipeline `root_path` to the notebook folder; the shared env module is uploaded as a workspace **file** (`.py`, import format `AUTO`) -- not a library -- and is imported through `root_path`, which Databricks adds to `sys.path`. Updating an existing pipeline is non-destructive: Bion reads the current spec and overwrites only `name`, `libraries`, `catalog`, `schema`, `serverless`, `root_path` and its own `configuration` keys (configuration is merged, never pruned -- a key Bion no longer emits stays until removed manually); notifications, tags, `run_as`, event log and other UI-added settings are preserved (`clusters` is dropped only when switching to serverless). With `--tables` on a `per_table` model the selected files are added to the existing library list rather than replacing it. The generated bundle pipeline resource carries the same `catalog` / `schema` / `serverless` (and `root_path` for `per_table`) on the resource itself, so the `default` target is Unity Catalog-correct; per-environment bundle targets override `catalog` and `schema`.
+
+> **Shared env module (`dlt_layout: per_table`):** a shared env module `{prefix}{ModelName}_env.py` is always emitted in `tables/` alongside the table files, with or without an `environments:` block (without one it holds the implicit `default` profile). It contains only the environment config code (no table definitions) and defines `__all__` listing `bion_subst` and every public variable it sets (`catalog`, `database`, `source_catalog`, `source_database`, `storage_account`, `container`, `folder_path`, `volume_name`, `source_secret_scope`, `dest_secret_scope`, `dest_root`), so each per-table file's `from {prefix}{ModelName}_env import *` imports exactly those names. The env module **MUST** be deployed together with the table files — deploying table files without the env module causes `ModuleNotFoundError` at pipeline startup. `dlt_layout: consolidated` inlines the same config code at the top of the single pipeline file.
 
 ### Databricks Asset Bundle (DAB) output
 
 Bundles are **off by default**. When `bundle_enabled: true` (or `--bundle` is passed), every `generate` and `deploy --target local` run also writes:
 
-- **`databricks.yml`** — bundle name, `include: [resources/*.yml]`, and one `targets.<name>:` block per `environments:` profile (or a single `default` target when `environments:` is absent). Each target's `workspace.host` is derived from the matching `environments.detection.workspace_urls` entry. For DLT models, each target also carries a per-target `resources.pipelines.<key>.{catalog,target}` override so the same pipeline resource can be deployed against a different catalog/database per environment.
-- **`resources/{ModelName}_job.yml`** (notebook path) or **`resources/{ModelName}_pipeline.yml`** (DLT path) — the job or pipeline resource definition. The notebook path always wraps `RunAllNotebooks` in a single task (its own internal per-table fan-out is unchanged, not duplicated at the bundle level); the DLT path references the single consolidated pipeline file, or an explicit list of every per-table file — including the shared env module, when applicable — for `dlt_layout: per_table`.
+- **`databricks.yml`** — bundle name, `include: [resources/*.yml]`, and one `targets.<name>:` block per `environments:` profile (or a single `default` target when `environments:` is absent). Each target's `workspace.host` is derived from the matching `environments.detection.workspace_urls` entry. For DLT models, each target also carries a per-target `resources.pipelines.<key>.{catalog,schema}` override (the profile's `dest_catalog` / `target_database`, each falling back to the global `destination` value) so the same pipeline resource can be deployed against a different catalog/schema per environment. With `detection.method: workspace_url`, keep one workspace per environment or pin the environment with `BION_ENV` (see the caveat under [Environment Runtime Detection](#environment-runtime-detection--environments-block)).
+- **`resources/{ModelName}_job.yml`** (notebook path) or **`resources/{ModelName}_pipeline.yml`** (DLT path) — the job or pipeline resource definition. The notebook path always wraps `RunAllNotebooks` in a single task (its own internal per-table fan-out is unchanged, not duplicated at the bundle level); the DLT path references the single consolidated pipeline file, or an explicit list of every per-table notebook for `dlt_layout: per_table` (the shared env module is a workspace file imported via `root_path`, not a library).
 
 Both files are written to `local_dependency_path`, alongside `RunAllNotebooks` / `Functions` / `UpdateSchema`.
 
@@ -799,8 +893,8 @@ Opt in with `--bundle` on `generate` or `deploy`, or set `bundle_enabled: true` 
 | Layout | Files generated | Code structure | Use when |
 |--------|----------------|----------------|----------|
 | `per_table` | One `.py` per table (`Customer.py`, `Address.py`, …) | Each file contains the full ETL logic for that table, with all column names, expressions, and DDL baked in as Python literals at generation time. | Default. Works for any model size. |
-| `consolidated` | One `.py` for the whole model (`CustomerConformed.py`) | Same as `per_table` — all tables' full ETL code is still baked in as literals, just concatenated into one file separated by markdown section dividers. No metadata; the code for each table is still hardcoded. | When you want a single Databricks job task or a small model where a single-file deployment is preferred. **Not** metadata-driven. |
-| `parameterized` | One `{ModelName}_ProcessTable.py` shared by all tables | A **single notebook whose ETL logic is identical for every table**. All table-specific config (catalog, database, columns, merge keys, feature flags, expectations, DDL) is serialized as a JSON string at generation time and passed as a `dbutils.widgets` argument at runtime. `RunAllNotebooks` calls this one notebook once per table in parallel, each time with a different JSON config. | When you want one notebook deployment that stays unchanged as tables are added/modified — only the config changes. Requires re-running `biontoolkit generate` to update the JSON config embedded in `RunAllNotebooks`. |
+| `consolidated` | One `.py` for the whole model (`CustomerConformed.py`) | Same as `per_table` — all tables' full ETL code is still baked in as literals, just concatenated into one file separated by markdown section dividers. No metadata; the code for each table is still hardcoded. | When you want a single Databricks job task or a small model where a single-file deployment is preferred. `RunAllNotebooks` calls the one model notebook once (it runs every table in sequence; `parallel_notebook_workers` and the `_Loop` / ISO-driver modes do not apply). **Not** metadata-driven. |
+| `parameterized` | One `{ModelName}_ProcessTable.py` shared by all tables | A **single notebook whose ETL logic is identical for every table**. All table-specific config (columns, merge keys, feature flags, expectations, DDL) is serialized as a JSON string at generation time and passed as a `dbutils.widgets` argument at runtime. `RunAllNotebooks` calls this one notebook once per table in parallel, each time with a different JSON config. | When you want one notebook deployment that stays unchanged as tables are added/modified — only the config changes. Requires re-running `biontoolkit generate` to update the JSON config embedded in `RunAllNotebooks`. |
 
 > **Key distinction:** `consolidated` still has per-table code sections hardcoded inline — it is not metadata-driven. `parameterized` is the metadata-driven layout: the notebook itself never changes, only the JSON config passed to it does.
 
@@ -824,20 +918,30 @@ The optional `environments:` block enables generated notebooks to auto-detect wh
 
 This is the recommended approach for the **generate once → check into repo → DevOps promotes** workflow.
 
-**When `environments:` is absent**, notebooks work exactly as before — all values are baked in as literals.
+**Every generated notebook starts with an environment config cell** (for DLT: the consolidated pipeline file starts with it, and `dlt_layout: per_table` files import it from the shared `<Model>_env.py` module). The cell is the only place catalog and schema names (and the per-environment storage values) appear as literals, as data in its `_ENV_CONFIG` dict; all other generated code reads the variables it sets. No widget or Spark-conf setting overrides the catalog or schema.
 
-**When `environments:` is present**, the generator injects a Python cell at the top of every notebook that:
+**When `environments:` is absent**, the cell holds one implicit profile named `default`, built from the top-level `source:` / `destination:` values, with no runtime detection (`method: none`). The runtime values are the same literals you configured. `validate` prints a note that the block is absent.
+
+**When `environments:` is present**, the cell:
 1. Reads `spark.conf.get("spark.databricks.workspaceUrl")` to identify the workspace
 2. Maps the URL to an environment name using the `workspace_urls` map you define
 3. Falls back to the `BION_ENV` cluster environment variable if the URL is not in the map
 4. Falls back to `default_env` (with a `[BION] WARNING` print) if neither is available
-5. Sets `catalog`, `database`, `storage_account`, `container`, `volume_name`, `source_catalog`, `source_database`, `source_secret_scope`, `dest_secret_scope`, and the resolved `folder_path` variables from the matched environment profile
+5. Sets `catalog`, `database`, `storage_account`, `container`, `volume_name`, `source_catalog`, `source_database`, `source_secret_scope`, `dest_secret_scope`, `dest_root`, and the resolved `folder_path` variables from the matched environment profile
+
+(Steps 1–4 depend on `detection.method`; see [Detection modes](#detection-modes).)
+
+Each profile value falls back to the top-level value when the profile omits it. **`source_catalog` / `source_database` then fall back to the destination:** if both the profile and the top-level value are empty, the cell sets `source_catalog = catalog` and `source_database = database` (resolved once, in the cell). Table-based sources, UC volume paths and DLT in-pipeline reads all use these per-environment variables.
+
+> **Known limitation (DLT with bundles):** with `detection.method: workspace_url` and several bundle targets deployed to the **same** workspace, the pipeline's env module detects the environment from the workspace URL, which can differ from the bundle target that set the pipeline's `catalog` / `schema`. Pin the environment with the `BION_ENV` environment variable on the pipeline, or use one workspace per environment.
+
+`dest_root` is the destination location root for external tables (`managed_tables: false`; empty string when managed), for example `abfss://gold@prodgoldstorage.dfs.core.windows.net/salesdw`. It is built at generate time per profile from the profile's `dest_storage_account` / `dest_container` / `dest_folder_path` (or `dest_s3_bucket` / `dest_s3_folder_path`), falling back to the top-level `destination` value for any field the profile omits. Generated `CREATE TABLE` statements then use `LOCATION '{dest_root}/<Table>'`, resolved at runtime, with or without an `environments:` block. The same `LOCATION` is emitted by the table notebooks, the parameterized `create_table_ddl` and the `UpdateSchema` main-table `CREATE`s (and the InferMissingRows stage tables), so whichever runs first creates an identical external table; with `managed_tables: true` none of them emit a `LOCATION`. If no environment profile resolves to a root, no `LOCATION` is emitted (managed tables, with a warning). If only some profiles resolve to a root, validation fails: set `environments.{env}.destination.dest_storage_account` (or `dest_s3_bucket`) for the others, or set `managed_tables: true`. The Type 4 `{Table}_History` table gets its `LOCATION` the same way; auxiliary tables (`Audit_RuntimeTableLog`, data-quality tables) are still created without one.
 
 All subsequent notebook cells use these variables — no hardcoded environment-specific values.
 
 #### YAML schema
 
-The `environments:` block must be **nested inside `settings:`** — at the same indentation level as `source:`, `destination:`, `processing:`, and `deployment:`.  A common mistake is placing it at the top level of `settings.yaml` (same level as `settings:` itself); the generator silently treats `environments` as absent when it is at the wrong level.
+The `environments:` block must be **nested inside `settings:`** — at the same indentation level as `source:`, `destination:`, `processing:`, and `deployment:`.  A common mistake is placing it at the top level of `settings.yaml` (same level as `settings:` itself); the loader moves a top-level `environments:` under `settings:` automatically (both multi-file and single-file models), but keep it nested so it sits with the settings it overrides.
 
 Full `settings.yaml` showing correct placement:
 
@@ -881,6 +985,7 @@ settings:                          # ← all model config lives here
       destination:
         dest_catalog:      dev_catalog
         dest_secret_scope: dev-kv-scope
+        dest_storage_account: devsilverstorage   # optional — external tables (managed_tables: false); literal, no <ENV:> tokens
 
     test:
       source:
@@ -891,6 +996,7 @@ settings:                          # ← all model config lives here
       destination:
         dest_catalog:      test_catalog
         dest_secret_scope: test-kv-scope
+        dest_storage_account: testsilverstorage
 
     prod:
       source:
@@ -901,6 +1007,7 @@ settings:                          # ← all model config lives here
       destination:
         dest_catalog:      prod_catalog
         dest_secret_scope: prod-kv-scope
+        dest_storage_account: prodsilverstorage
 ```
 
 Per-environment fields under `{env-name}.source` / `{env-name}.destination` **override** the corresponding top-level `source:` / `destination:` values. **Omitted fields fall back to the top-level values** — so an env profile only needs to specify what actually varies per environment. Fields that are truly identical across environments (e.g. `file_type`, `file_pattern`) can be left in the top-level blocks and need not be repeated in every profile.
@@ -917,21 +1024,31 @@ Per-environment fields under `{env-name}.source` / `{env-name}.destination` **ov
 
 #### Pinned generation with `--env`
 
-Pass `--env prod` to the `generate` command to bypass runtime detection and hardcode a specific environment in the generated notebook:
+> **Default: omit `--env`.** Generated code is meant to detect its environment at runtime (`detection.method` above), so one set of generated files can be promoted unchanged from dev to test to prod and each copy picks up its own environment's catalogs and schemas. Use `--env` only in the specific circumstances listed below.
+
+`--env <profile>` (on `generate` and `deploy`) bypasses runtime detection and hardcodes the environment *name* in the generated config cell:
 
 ```bash
 biontoolkit generate --model models/silver/CustomerConformed --env prod
 ```
 
-This is useful for:
-- Local development against a specific workspace
-- Debugging what a prod notebook looks like
-- Generating for a workspace whose URL hasn't been added to the map yet
+Use it **only** when runtime detection cannot identify the environment:
+- **Several environments share one workspace**, so the workspace URL cannot tell them apart.
+- **Serverless compute** (notebooks, jobs or pipelines) with `detection.method: env_var`, where the `BION_ENV` environment variable cannot be set.
+- **Local or CI runs** outside any workspace listed in `workspace_urls`.
 
-When `--env` is used:
-- `_bion_env = "prod"` is hardcoded (no URL-map lookup, no `BION_ENV` check)
-- The `_ENV_CONFIG` dict is still embedded for reference
-- Applicable only when `environments:` block is present in the model settings
+In every other case, leave `--env` off. If a workspace is missing from `workspace_urls`, add it to the map rather than pinning.
+
+What `--env` does and does not change:
+- Only the environment selection is fixed: `_bion_env = "prod"` replaces the URL-map lookup and the `BION_ENV` check.
+- Catalog and schema values are **not** hardcoded: the full `_ENV_CONFIG` dict is still embedded, and values still come from the chosen profile with fallback to the global `source` / `destination` blocks.
+- For a DLT model, `deploy --target api --env X` also registers the pipeline with profile `X`'s catalog/schema (pipeline settings are deploy-time configuration).
+
+> **Warning — pinned code ignores the workspace it runs in.** Code generated with `--env prod` runs against the **prod** catalogs and schemas wherever it is deployed, including a dev workspace. Nothing currently checks that the pinned environment matches the target workspace (`deploy --target api` deploys to the workspace in `DATABRICKS_HOST`, independently of `--env`). Make sure the pinned environment and the deployment target agree.
+
+Validation of the name:
+- Applicable only when `environments:` block is present in the model settings. Without one, `generate --env <name>` warns that the flag is ignored (unless `<name>` is `default`, the implicit profile) and `deploy --target api --env <name>` is an error
+- `generate --env` with a name that is not a defined profile only warns (the generated cell then raises `Unknown environment` at runtime); `deploy --target api --env` with an unknown profile exits with an error
 
 #### `environments:` section fields
 
@@ -941,21 +1058,33 @@ When `--env` is used:
 | `detection.default_env` | string | yes | Environment name to use when detection fails. Must be a key in the profiles below. |
 | `detection.workspace_urls` | map | when `method: workspace_url` | Map of `{workspace-url: env-name}`. |
 | `{env-name}.source.storage_account` | string | no | Azure storage account for this environment's source data. |
-| `{env-name}.source.source_catalog` | string | no | Unity Catalog catalog for source data. |
-| `{env-name}.source.source_database` | string | no | Database within `source_catalog`. |
-| `{env-name}.source.source_secret_scope` | string | no | Databricks secret scope for source storage credentials. |
+| `{env-name}.source.source_catalog` | string | no | Unity Catalog catalog for source data (table-based sources and UC volume paths). Falls back to top-level `source.source_catalog`; if that is also empty, to this environment's resolved destination `catalog`. |
+| `{env-name}.source.source_database` | string | no | Database within `source_catalog`. Falls back to top-level `source.source_database`; if that is also empty, to this environment's resolved destination `database`. |
+| `{env-name}.source.source_refs` | map | no | Per-environment overrides of the global `source.source_refs`: `{name: {catalog, database}}`. Each field falls back to the global ref's value. May only override refs defined globally (a new name is a `validate` error). See [Runtime tokens and `source_refs`](#runtime-tokens-and-source_refs). |
+| `{env-name}.source.source_secret_scope` | string | no | Databricks secret scope name. **No effect:** assigned to the `source_secret_scope` notebook variable, but the generated code never calls `dbutils.secrets.get` (`validate` warns when it is set). |
 | `{env-name}.source.container` | string | no | Azure container override for this environment. When set, replaces the top-level `source.container` value at runtime. |
 | `{env-name}.source.folder_path` | string | no | Folder/path override for this environment. Supports `{storage_account}`, `{container}`, `{volume_name}` runtime tokens that are substituted with the resolved environment values. |
 | `{env-name}.source.volume_name` | string | no | Unity Catalog volume name override. When set, replaces the top-level `source.volume_name` value at runtime. |
 | `{env-name}.destination.dest_catalog` | string | no¹ | Unity Catalog catalog for destination tables. Falls back to top-level `destination.dest_catalog`. |
 | `{env-name}.destination.target_database` | string | no¹ | Database/schema within `dest_catalog` (e.g. `silver`). Falls back to top-level `destination.target_database`. |
-| `{env-name}.destination.dest_secret_scope` | string | no | Databricks secret scope for destination storage credentials. |
+| `{env-name}.destination.dest_secret_scope` | string | no | Databricks secret scope name. **No effect:** assigned to the `dest_secret_scope` notebook variable, but the generated code never calls `dbutils.secrets.get` (`validate` warns when it is set). |
+| `{env-name}.destination.dest_storage_account` | string | no | Azure storage account for external-table `LOCATION` (`managed_tables: false`). Falls back to top-level `destination.dest_storage_account`. Literal only; `<ENV:...>` is rejected. |
+| `{env-name}.destination.dest_container` | string | no | Azure container override for external-table `LOCATION`. Falls back to `destination.dest_container`. |
+| `{env-name}.destination.dest_folder_path` | string | no | Folder override for external-table `LOCATION`. Falls back to `destination.dest_folder_path`. |
+| `{env-name}.destination.dest_s3_bucket` | string | no | AWS S3 bucket override for external-table `LOCATION`. Falls back to `destination.dest_s3_bucket`. |
+| `{env-name}.destination.dest_s3_folder_path` | string | no | AWS S3 folder override for external-table `LOCATION`. Falls back to `destination.dest_s3_folder_path`. |
 
 ¹ At least one of (env-profile value, top-level value) MUST be non-empty for `dest_catalog` and `target_database`. The env cell raises `ValueError` at runtime if either resolves empty.
 
 #### Runtime placeholder substitution
 
-When `environments:` is present, `TableRunConfig.source_path` is emitted as a template like `abfss://{container}@{storage_account}.dfs.core.windows.net/{folder_path}` (or `/Volumes/{source_catalog}/{source_database}/{volume_name}` for UC volumes). The env cell defines a `_env_subst(s)` helper that resolves these `{token}` placeholders against the env-resolved variables (`catalog`, `database`, `storage_account`, `container`, `folder_path`, `volume_name`, `source_catalog`, `source_database`, `source_secret_scope`, `dest_secret_scope`). Unknown tokens are left as-is (SafeDict / `__missing__`) so substitution never raises `KeyError`. The parameterized notebook routes `_cfg["source_path"]` and `_cfg["hwm_source_root"]` through `_env_subst` before use.
+The config cell defines a public helper, `bion_subst(s)`, that replaces these known `{token}` placeholders with the env-resolved variables: `{catalog}`, `{database}`, `{source_catalog}`, `{source_database}`, `{storage_account}`, `{container}`, `{folder_path}`, `{volume_name}`, `{source_secret_scope}`, `{dest_secret_scope}`, `{dest_root}`. It is a regex substitution of those names only: any other text in braces (`{}`, `{0}`, glob alternation such as `{a,b}`, unknown names) is left unchanged, so it never raises and is safe on SQL, paths and file patterns. A non-string argument is returned as-is. You can call `bion_subst` in your own custom code cells (and, in DLT, it is exported by the env module).
+
+When the model defines `source.source_refs`, `bion_subst` also resolves `{source.<name>.catalog}` / `{source.<name>.database}`, and the cell sets a `source_refs` variable (the resolved `{name: {catalog, database}}` map for the active environment; the DLT env module does not list it in `__all__`, so use `bion_subst` there). In that case an unknown `{source.…}` token raises `ValueError` listing the defined refs, unlike other unknown braces. Generated code runs `table_query`, file patterns and `streaming_source_variable` through `bion_subst`; see [Runtime tokens and `source_refs`](#runtime-tokens-and-source_refs) for which tokens to use where.
+
+File-based source paths are built from these tokens and resolved with `bion_subst` at runtime, for example `abfss://{container}@{storage_account}.dfs.core.windows.net/{folder_path}` or `/Volumes/{source_catalog}/{source_database}/{volume_name}` for UC volumes; the cell also runs `folder_path` / `volume_name` themselves through `bion_subst`, so a profile `folder_path` may contain `{storage_account}`, `{container}` or `{volume_name}`. In the parameterized layout, the `_cfg` JSON carries no catalog or schema names (`ProcessTable` reads `catalog`, `database`, `source_catalog` and `source_database` from its config cell); `_cfg["source_path"]`, `_cfg["hwm_source_root"]`, `_cfg["create_table_ddl"]` and `_cfg["type4_history_ddl"]` (whose `{catalog}.{database}` and `LOCATION '{dest_root}/<Table>'` are placeholders) go through `bion_subst` before use. Table notebooks, `ProcessTable`, `RunAllNotebooks` / `UpdateSchema` and the `table_configs` JSON must come from the same `generate` run: regenerate and redeploy all of a model's notebooks together.
+
+> **AWS S3 sources are not per-environment yet.** Environment profiles have no `source.s3_bucket` / `source.s3_folder_path`: an S3 file source always reads `s3://<source.s3_bucket>/<source.s3_folder_path>` from the top-level `source:` block in every environment. Per-environment S3 *destination* storage (`dest_s3_bucket` / `dest_s3_folder_path`) is supported.
 
 #### Generated resolution cell (example)
 
@@ -982,16 +1111,120 @@ if _bion_env not in _ENV_CONFIG:
 
 _env_cfg            = _ENV_CONFIG[_bion_env]
 catalog             = _env_cfg["catalog"]
+database            = _env_cfg["database"]
 storage_account     = _env_cfg["storage_account"]
-source_catalog      = _env_cfg["source_catalog"]
-source_database     = _env_cfg["source_database"]
+# ... container, folder_path, volume_name ...
+# Empty source catalog / schema mean the destination (resolved once, here).
+source_catalog      = _env_cfg["source_catalog"] or catalog
+source_database     = _env_cfg["source_database"] or database
 source_secret_scope = _env_cfg["source_secret_scope"]
 dest_secret_scope   = _env_cfg["dest_secret_scope"]
+dest_root           = _env_cfg["dest_root"]
+# ... fail-fast check that catalog and database are non-empty ...
+
+def bion_subst(_s):
+    ...  # replaces only the known {token} names listed above
+
+folder_path = bion_subst(folder_path)
+volume_name = bion_subst(volume_name)
 
 print(f"[BION] Environment: {_bion_env} | catalog: {catalog} | workspace: {_workspace_url}")
 ```
 
-Secret scope *names* are embedded in the notebook; secret *values* are always retrieved at runtime via `dbutils.secrets.get()` — never stored in generated code.
+Secret scope *names* are embedded in the notebook as variables, but the generated code never calls `dbutils.secrets.get()`, so the secret scope settings currently have no effect (`validate` warns when they are set). No secret values are stored in generated code.
+
+---
+
+### Runtime tokens and `source_refs`
+
+Do not write catalog (or schema) names into `table_query`, file patterns or `streaming_source_variable`: a literal name pins the code to one environment. Use these tokens instead. Generated code resolves them at runtime with `bion_subst`, from the environment profile that is active (or the implicit `default` profile when there is no `environments` block).
+
+| Token | Runtime value |
+|-------|---------------|
+| `{catalog}` | Destination catalog: profile `destination.dest_catalog`, else the global one. |
+| `{database}` | Destination schema: profile `destination.target_database`, else the global one. |
+| `{source_catalog}` | Primary source catalog: profile `source.source_catalog`, else the global one, else `{catalog}`. |
+| `{source_database}` | Primary source schema: profile `source.source_database`, else the global one, else `{database}`. |
+| `{source.<name>.catalog}` | Catalog of the named extra source `<name>` (see `source_refs` below): profile value, else the global ref's value. |
+| `{source.<name>.database}` | Schema of the named extra source `<name>`, same fallback. |
+| `<tablename>` | File patterns only. The table name, replaced at **generate** time. |
+| `<catalogname>` / `<schemaname>` | File patterns only. **Deprecated** aliases for `{catalog}` / `{database}` (runtime, destination); `validate` warns. |
+
+Where the tokens are resolved:
+
+| Setting | Where |
+|---------|-------|
+| Table `table_query` | Notebooks: `per_table`, `consolidated` and `parameterized` (`ProcessTable`). DLT / Lakeflow does not run `table_query` at all (see [Foreign keys](#foreign-keys-hashed-fk-columns)). |
+| `source.file_pattern`, table `source_file_pattern` | Notebooks (all layouts) and DLT. |
+| `processing.streaming_source_variable` | DLT. |
+
+Rules:
+
+- Values are inserted as-is, without quoting. If a name needs quoting, put the backticks in the text: `` `{source.crm.catalog}`.`{source.crm.database}`.Customer ``.
+- `{source.<name>.…}` is the only form for named sources (dotted; no `{source_crm_catalog}` style).
+- Any other text in braces is left unchanged: `{}`, `{0}`, glob alternation such as `{a,b}`, unknown names. `bion_subst` also resolves the storage tokens (`{storage_account}`, `{container}`, `{folder_path}`, `{volume_name}`, `{dest_root}`, ...) listed under [Runtime placeholder substitution](#runtime-placeholder-substitution). Doubled braces are not an escape.
+- A `{source.…}` token that is malformed (not `{source.<name>.catalog}` / `{source.<name>.database}`) or names an undefined ref is a `validate` and `generate` error. At runtime, in a model that defines `source_refs`, an unknown `{source.…}` raises `ValueError` listing the defined refs.
+- `validate` warns when a `table_query` contains a configured catalog name followed by `.` (for example `prod_bronze.sales.Orders` or `` `prod_bronze`.sales ``, any case) and names the token to use. Catalog values containing `<ENV:...>` are not checked, nor are schema names.
+- A model that uses none of these tokens behaves as before.
+
+#### `source_refs` — named extra sources
+
+`{source_catalog}` / `{source_database}` cover the model's primary source. For each other catalog / schema a query reads from, define a named ref under `source.source_refs` and override it per environment where it differs:
+
+- Shape: `source.source_refs: {<name>: {catalog: ..., database: ...}}`. Names must match `^[A-Za-z_][A-Za-z0-9_]*$`.
+- `environments.<env>.source.source_refs.<name>` overrides fields of a global ref; an omitted field falls back to the global ref's value. A profile may not introduce a ref that is not defined globally (`validate` error).
+- Without an `environments` block, the global refs are used as they are.
+- Every ref's `catalog` and `database` must resolve non-empty in every profile (or in the globals when there are no profiles); otherwise `validate` / `generate` fail.
+- The `validate` literal-catalog warning also covers ref catalogs and suggests `{source.<name>.catalog}`.
+
+Example: orders come from the primary source; customer attributes come from a CRM catalog whose name differs in prod.
+
+```yaml
+# settings.yaml
+settings:
+  source:
+    source_type: table
+    source_catalog: dev_bronze
+    source_database: sales
+    source_refs:
+      crm:
+        catalog: dev_crm
+        database: customers
+  destination:
+    dest_catalog: dev_gold
+    target_database: gold
+  environments:
+    detection:
+      method: workspace_url
+      default_env: dev
+      workspace_urls:
+        adb-111111111111.1.azuredatabricks.net: dev
+        adb-999999999999.9.azuredatabricks.net: prod
+    dev:
+      destination:
+        dest_catalog: dev_gold          # everything else falls back to the globals
+    prod:
+      source:
+        source_catalog: prod_bronze
+        source_refs:
+          crm:
+            catalog: prod_crm           # database falls back to the global "customers"
+      destination:
+        dest_catalog: prod_gold
+```
+
+```yaml
+# tables/FactOrders.yaml
+table_name: FactOrders
+settings:
+  table_query: |
+    SELECT o.OrderId, o.OrderDate, o.Amount, c.Segment
+    FROM {source_catalog}.{source_database}.Orders o
+    JOIN {source.crm.catalog}.{source.crm.database}.Customer c
+      ON c.CustomerId = o.CustomerId
+```
+
+At runtime the query reads `dev_bronze.sales.Orders` joined to `dev_crm.customers.Customer` in dev, and `prod_bronze.sales.Orders` joined to `prod_crm.customers.Customer` in prod; the table is written to `dev_gold.gold` / `prod_gold.gold`. The same generated notebook runs in both. To read a table this model writes, use `{catalog}.{database}.<Table>`.
 
 ---
 
@@ -1012,8 +1245,8 @@ Setting `processing.metadata_json_files_enabled: true` switches to a file-based 
 # settings.yaml
 deployment:
   artifact_layout: parameterized
-  local_process_path:    "<ENV:REPO_ROOT>/notebooks/silver/tables"   # local write path; <ENV:...> stripped for relative-path compute
-  local_dependency_path: "<ENV:REPO_ROOT>/notebooks/silver/common"  # shares same <ENV:REPO_ROOT> prefix
+  local_process_path:    "<ENV:REPO_ROOT>/notebooks/silver/process"   # local write path; <ENV:...> stripped for relative-path compute
+  local_dependency_path: "<ENV:REPO_ROOT>/notebooks/silver/shared"  # shares same <ENV:REPO_ROOT> prefix
 
 processing:
   metadata_json_files_enabled: true   # default: false (inline embedding)
@@ -1023,7 +1256,7 @@ processing:
 ```python
 _nb_path     = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
 dep_path     = _nb_path.rsplit("/", 1)[0]   # runtime workspace path of this notebook's folder
-_proc_offset = "../tables"                  # relative offset — baked at generation time
+_proc_offset = "../process"                  # relative offset — baked at generation time
 process_path = dep_path + "/" + _proc_offset
 ```
 
@@ -1060,9 +1293,8 @@ settings:
   table_query: null
   include_in_workflow: true
   skip_on_build: false
+  depends_on: []   # same-model table names to finish first, e.g. [DimCustomer]
   infer_missing_records: false
-  view_only: false
-  suppress_date_fk: false
   beginning_cell: |
     print("Starting Customer load")
   pre_query_cell: null
@@ -1100,7 +1332,6 @@ columns:
     expression: "CAST(<value> AS DECIMAL(18,4))"
   - name: LoadDate
     data_type: DATE
-    is_partition_by: true
   - name: CustomerName_upper
     data_type: STRING
     expression: "UPPER(<value>)"
@@ -1111,31 +1342,35 @@ columns:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `source_file_pattern` | string \| null | `null` | Overrides the model-level `file_pattern` for this table only. Same token support (`<tablename>` etc.). |
-| `table_query` | string \| null | `null` | Custom SparkSQL `SELECT` statement used as the source for this table. Required for Gold and Tier-2 Silver tables that join across sources. |
+| `source_file_pattern` | string \| null | `null` | Overrides the model-level `file_pattern` for this table only. Same token support (`<tablename>`, `{catalog}`, `{source_catalog}`, `{source.<name>.catalog}`, ...). |
+| `table_query` | string \| null | `null` | Custom SparkSQL `SELECT` statement used as the source for this table. Required for Gold and Tier-2 Silver tables that join across sources. **Never hardcode a catalog name:** write `{source_catalog}.{source_database}.Orders`, `{catalog}.{database}.DimCustomer` or `{source.<name>.catalog}.{source.<name>.database}.Customer`; the tokens resolve at runtime per environment in the `per_table`, `consolidated` and `parameterized` layouts (`validate` warns on a literal catalog name). Not executed by DLT / Lakeflow. See [Runtime tokens and `source_refs`](#runtime-tokens-and-source_refs). |
 | `include_in_workflow` | bool | `true` | When `false`, this table is excluded from `RunAllNotebooks` execution. |
+| `depends_on` | list of strings | `[]` | Names of tables **in the same model** (bare names, case-insensitive; no catalog/schema qualifier, no cross-model names) that `RunAllNotebooks` must finish successfully before it runs this table. In `per_table` and `parameterized` layouts, RunAllNotebooks submits a table only when all its dependencies ended ok; if one fails (after `max_notebook_retries`) its dependents are not run and are reported as `Child: dependency failed: Parent` (`Grand: dependency failed: Child (blocked by Parent)` for transitive ones); independent tables keep running. A dependency on a `loop_until_no_files_left` or ISO-folder table is satisfied when the whole loop/driver run ends; a loop that stops at `max_loop_iterations` does not count as a failure, and a dependent waits as long as its dependency runs. `validate` errors on an unknown name, a self-reference or a cycle (the message shows the path). A dependency that is inactive, `skip_on_build` or `include_in_workflow: false` produces a warning and the edge is dropped; with `generate --tables`, an edge to an unselected table is dropped. `consolidated` (deprecated) only orders its table sections topologically and RunAllNotebooks is unchanged; DLT / streaming models ignore it with a warning. Without any `depends_on` the generated RunAllNotebooks is unchanged. |
 | `skip_on_build` | bool | `false` | Skip this table entirely during `generate` and `deploy` (useful for temporarily disabling a table without deleting its YAML). |
-| `is_date_table` | bool | `false` | Mark this table as the Date Dimension; suppresses auto-generation of Date FK references pointing back to it. |
+| `is_date_table` | bool | `false` | Mark this table as the Date Dimension: it is generated by the built-in Date Dimension generator instead of the standard MERGE notebook, and gets no framework columns. (There is no automatic Date FK generation, so it suppresses nothing.) |
 | `infer_missing_records` | bool \| null | `null` | Override the model-level `infer_missing_records_enabled` flag for this table (true or false). Applies to the table's own FKs; it has no effect on a table that is only referenced as a dimension. |
 | `dedup_source_enabled` | bool \| null | `null` | Override the model-level `dedup_source_enabled` flag for this table only. |
 | `dedup_source_recency_column` | string \| null | `null` | Override the model-level `dedup_source_recency_column` for this table only. |
-| `view_only` | bool | `false` | Generate a `CREATE OR REPLACE VIEW` for this table instead of a managed Delta table. |
-| `suppress_date_fk` | bool | `false` | Do not auto-generate Date Dimension foreign key references for this table even if date columns are present. |
+| `track_history_columns` | list of strings \| null | `null` | **DLT AUTO CDC SCD2 only.** Active declared **non-key** columns whose changes create a new version (`track_history_column_list`). Mutually exclusive with `track_history_except_columns` (error); every name must be an active declared column (error). Surrogate / integer keys, `ChangeHash` and `Audit_*` columns are always excluded from tracking (a warning if listed here). Warning "ignored" outside DLT SCD2. Emitted by the generator. |
+| `track_history_except_columns` | list of strings \| null | `null` | **DLT AUTO CDC SCD2 only.** Extra columns added to the auto-computed `track_history_except_column_list` (surrogate / integer keys, FK integer companions, `ChangeHash` and every `Audit_*` column are always excluded). Same checks as `track_history_columns`; source key columns are rejected. Emitted by the generator. |
+| `view_only` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** No view is generated; the table is built as a normal Delta table. |
+| `suppress_date_fk` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** There is no automatic Date Dimension FK generation to suppress. |
 | `beginning_cell` | string \| null | `null` | Python code string injected at the start of this table's notebook (runs before source read). Enabled when `processing.beginning_cells_enabled: true`. |
 | `pre_query_cell` | string \| null | `null` | Python code string injected just before the MERGE statement. |
 | `end_cell` | string \| null | `null` | Python code string injected at the end of the notebook, after MERGE and statistics. |
 
 ### `expectations` — Data Quality Rules
 
-Defined per table under `settings.expectations`. Requires `processing.expectations_enabled: true` on the model.
+Defined per table as a top-level `expectations:` list in the table YAML (canonical; written back by the tool). `settings.expectations` is also accepted; defining both is a load error. Requires `processing.expectations_enabled: true` on the model.
 
 ```yaml
-settings:
-  expectations:
-    - name: revenue_positive
-      expression: "Revenue > 0"
-      action: write_and_audit
+expectations:
+  - name: revenue_positive
+    expression: "Revenue > 0"
+    action: write_and_audit
 ```
+
+> **Behavior change:** a top-level `expectations:` list was previously ignored (only `settings.expectations` was read). It now applies when `expectations_enabled: true`, including `action: fail` rules, which abort the run on a violating row.
 
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
@@ -1157,6 +1392,8 @@ Behaviour differs between the **notebook path** and the **DLT path** (`streaming
 
 The audit table `{catalog}.{database}.{TableName}_Audit_DataQualityViolations` is created automatically by `UpdateSchema` when `expectations_enabled: true` and the table has at least one expectation.
 
+**Expectations and incremental loads (high-watermark):** rows removed by `drop` or `audit_only` are **not retried** unless they change. The watermark is computed before expectations run, so the run's watermark moves past them and an unchanged row is not re-read. A corrected row is picked up again only if the correction moves its watermark column past the stored watermark, so use a column that changes on every update (e.g. a modified timestamp), not a load or insert date. File-level and ISO-folder watermarks behave the same way: a corrected row must arrive in a new file or folder. `fail` is different: the run aborts before the MERGE and before the watermark is committed, so the whole batch is read again next run. Exception: rows whose column-level watermark is `NULL` are re-read on every run (`hwm_include_null_rows: true`, the default), so a failing `NULL`-watermark row is re-evaluated each run, and with `audit_only` / `write_and_audit` it is written to the audit table again each run.
+
 ---
 
 ## Column Reference
@@ -1172,12 +1409,12 @@ Each entry in `columns:` describes one column in the target Delta table.
 | `size` | int \| null | `null` | For `VARCHAR` / `CHAR` — maximum character length. |
 | `is_source_key` | bool | `false` | Part of the business / natural key. At least one column per table must be `true`. Used in the MERGE ON condition when the table has no generated surrogate key (otherwise the SK is the merge identity). |
 | `is_surrogate_key` | bool | `false` | This column holds the SHA2 hash surrogate key computed from the source key columns. At most one per table. When `processing.surrogate_keys_enabled: true`, you do not need to declare this column (or its `_Id` integer companion) yourself — see "Column auto-synthesis" under Surrogate / hash keys above. |
-| `is_high_watermark` | bool | `false` | This column drives incremental filtering when `use_high_watermark: true`. At most one per table. |
+| `is_high_watermark` | bool | `false` | This column drives incremental filtering when `use_high_watermark: true`. At most one per table. Rows where it is `NULL` follow `hwm_include_null_rows` (loaded every run by default; they never become the watermark). |
 | `foreign_table` | string \| null | `null` | Name of a dimension (in the same model) whose surrogate key this column references (e.g. `DimRegion`). Without an `expression` the column is hashed from the source columns `foreign_<this column>_<dimension source key>`; see "Foreign keys (hashed FK columns)" below. |
-| `is_type4` | bool | `false` | This column participates in SCD Type 4 history tracking. |
+| `is_type4` | bool | `false` | This column participates in SCD Type 4 history tracking. All Type 4 columns of a table share ONE history table, `{Table}_History`, which keeps every version of the tracked values (see "SCD Type 4 history table" below). A table whose only `is_type4` columns are inactive, or a model with a table literally named `{Table}_History`, fails validation. |
 | `expression` | string \| null | `null` | SparkSQL transform applied to this column at load time. The placeholder `<value>` is replaced with the source column reference. Example: `"UPPER(<value>)"`, `"CAST(<value> AS DECIMAL(18,4))"`. |
-| `alternate_key_group` | string | `""` | Alternate Key group identifier for multi-source integration scenarios. |
-| `is_partition_by` | bool | `false` | Include this column in `PARTITION BY` on the `CREATE TABLE` DDL. |
+| `alternate_key_group` | string | `""` | **Not implemented — accepted but ignored (`validate` warns).** Reserved: Alternate Key group identifier for multi-source integration scenarios. |
+| `is_partition_by` | bool | `false` | **Not implemented — accepted but ignored (`validate` warns).** No `PARTITION BY` is emitted; tables are created unpartitioned. |
 | `is_zorder_by` | bool | `false` | Include this column in `OPTIMIZE … ZORDER BY` at the end of each notebook run. |
 | `is_active` | bool | `true` | When `false`, the column is retained in YAML but excluded from all generated code. |
 
@@ -1257,7 +1494,7 @@ settings:
         s.Quantity,
         s.OrderDate,
         s.ShipDate
-    FROM silver.SalesOrder s
+    FROM {source_catalog}.{source_database}.SalesOrder s
 columns:
   - { name: OrderKey, data_type: STRING, is_source_key: true }
   - { name: SK_ProductLocation, data_type: BINARY, foreign_table: DimProductLocation }
@@ -1269,13 +1506,20 @@ columns:
 ```
 
 `validate` / `generate` / `deploy` reject (each message says how to fix it; `expression` is
-always the escape hatch): a hashed FK whose `foreign_table` is not an active, generated table
-of the model (an inactive or `skip_on_build` dimension does not count); a dimension with no
-source keys; a hashed FK in a model with a **file-based source**; `passthrough_surrogate_keys`
+always the escape hatch): a dimension with no source keys; a hashed FK in a model with a **file-based source**; `passthrough_surrogate_keys`
 enabled (dimension keys are not hashed, so a hashed FK cannot match them); a hashed FK on a
 table without a `table_query`; an expected `foreign_*` name that collides with another
 expected name or a declared column. Only generated tables (active, not `skip_on_build`) are
-validated. They **warn** (best effort) when an expected `foreign_*` name does not appear as a
+validated. A hashed FK whose `foreign_table` is not an active, generated table of the model
+(an inactive or `skip_on_build` dimension does not count; typically the dimension is not
+built yet, or it lives in another model) is only a **warning**: the FK column is loaded as
+`CAST(NULL AS BINARY)` and its integer key as `CAST(NULL AS BIGINT)` on every row, no
+`foreign_*` columns or `table_query` are needed for it, and rows still load. Add the dimension
+table to the model and reload the table to populate the keys. This applies only when the
+dimension **table** is missing from the model. A fact key value that has no matching **row** in
+a dimension the model does build is different: it still gets its normal hashed FK (an
+all-NULL reference gets the unknown-member key), and `infer_missing_records_enabled` can insert
+a placeholder dimension row for it. They also **warn** (best effort) when an expected `foreign_*` name does not appear as a
 whole identifier in the `table_query` text (SQL comments are ignored; a longer alias such as
 `foreign_SK_X_KeyText` does not satisfy `foreign_SK_X_Key`).
 
@@ -1290,9 +1534,10 @@ drops the columns afterwards; `InferMissingRows` creates the dimension rows from
 
 `UpdateSchema.py` is a shared notebook generated alongside the table notebooks. It can be run once per environment to create the schema and all target tables up front; this is optional, because table notebooks create their own table and back-fill missing framework columns (nothing runs `UpdateSchema` automatically).
 
-- Emits `CREATE CATALOG IF NOT EXISTS` and `CREATE SCHEMA IF NOT EXISTS` unless `dest_catalog_suppress_create` / `dest_database_suppress_create` are set.
+- Emits `CREATE SCHEMA IF NOT EXISTS` unless `dest_database_suppress_create` is set. No `CREATE CATALOG` is emitted (the catalog must already exist), so `dest_catalog_suppress_create` has no effect.
 - Emits `CREATE TABLE IF NOT EXISTS` for each active table when `include_create_statements: true`.
 - Emits `CREATE TABLE IF NOT EXISTS {TableName}_Audit_DataQualityViolations` for each table that has expectations defined, when `expectations_enabled: true`.
+- Emits `CREATE TABLE IF NOT EXISTS {TableName}_History` for each table with active `is_type4` columns (same DDL as the table notebook: surrogate key, the Type 4 columns, `Audit_EffectiveDate`, `Audit_ExpiredDate`, `Audit_RowIsCurrent`, and `LOCATION` for `managed_tables: false`).
 - Creates auxiliary tables when their associated feature flags are enabled:
   - `Audit_RuntimeTableLog` — created when `table_statistics_enabled: true`
   - `HighWatermark` — created when `use_high_watermark: true`
@@ -1324,7 +1569,7 @@ settings:
     dest_catalog: dev_catalog
     managed_tables: false
     dest_cloud_provider: azure
-    dest_storage_account: "<ENV:GOLD_STORAGE_ACCOUNT>"
+    dest_storage_account: devgoldstorage        # literal; <ENV:...> is not resolved here (use environments.{env}.destination for per-env values)
     dest_container: gold
     dest_folder_path: salesdw
 
@@ -1343,9 +1588,8 @@ settings:
     add_grave_accent: true
 
   deployment:
-    local_deployment_enabled: true
-    local_process_path:    "<ENV:REPO_ROOT>/notebooks/gold/tables"   # local write path only
-    local_dependency_path: "<ENV:REPO_ROOT>/notebooks/gold/common"  # must share a common prefix with local_process_path
+    local_process_path:    "<ENV:REPO_ROOT>/notebooks/gold/process"   # local write path only
+    local_dependency_path: "<ENV:REPO_ROOT>/notebooks/gold/shared"  # must share a common prefix with local_process_path
 ```
 
 ---
@@ -1357,7 +1601,7 @@ settings:
 | `is_source_key` | Natural/business key — used in MERGE ON clause |
 | `is_surrogate_key` | SHA2 binary surrogate key; the table merges on it (MERGE ON clause). With `surrogate_keys_enabled: true`, this column (and its `_Id` companion) is auto-synthesized if not declared — see "Column auto-synthesis" earlier in this document. |
 | `is_high_watermark` | Timestamp used for incremental extraction |
-| `is_type4` | SCD Type 4 — full row stored in history table on change |
+| `is_type4` | SCD Type 4 — every version of the Type 4 columns kept in the single `{Table}_History` table (open row = current version, like SCD2) |
 | `foreign_table: <TableName>` | References the surrogate key of a dimension in the same model — set on the column, not a bool flag. Hashed from `foreign_<column>_<dim key>` source columns unless `expression` is set |
 | `is_active` | Include column in generated code (false = excluded) |
 
@@ -1368,17 +1612,22 @@ settings:
 
 ---
 
-## Workspace Configuration (`workspace.yaml`)
+## Workspace Configuration (`.core_accelerate/global_settings.yaml`)
 
-Optionally place at the project root. Discovered by walking up from the current directory.
+Optional. A workspace is marked by a `workspace.yaml` file at the project root (discovered by walking up from the model directory); `workspace.yaml` is only a marker (it holds just the workspace name, no settings). Workspace-wide settings live in `.core_accelerate/global_settings.yaml` next to it (flat keys, created by `workspace create`). There is no `default_catalog` setting: the destination catalog always comes from the model's `destination.dest_catalog` (or `environments`).
 
 ```yaml
-name: MyWorkspace
-default_catalog: dev_catalog
+# .core_accelerate/global_settings.yaml
 cloud_provider: azure
-global_settings:
-  drawio_executable_path: "C:/Program Files/draw.io/draw.io.exe"
+branding_image_url: "https://example.com/logo.png"
 ```
+
+| Key | Used by |
+|-----|---------|
+| `branding_image_url` | `generate` / `deploy`: the only global setting that affects generated notebooks. |
+| `cloud_provider`, `unity_catalog_enabled`, `default_bronze_database` / `default_silver_database` / `default_gold_database`, `azure_catalogs` / `aws_catalogs` | Only displayed by `workspace show`; generation does not use them. |
+| `bronze_override_keys_azure` / `silver_override_keys_azure` / `gold_override_keys_azure`, `bronze_override_keys_aws` / `silver_override_keys_aws` / `gold_override_keys_aws`, `default_managed_tables`, `silver_table_statistics_enabled` / `gold_table_statistics_enabled`, `layer_name_bronze` / `layer_name_silver` / `layer_name_gold` | **Not used by generation** (`generate` / `deploy` warn when they are set). Set the equivalent values in the model's `settings.yaml`. |
+| `drawio_executable_path` | Intended for `diagram --open`, but currently **not applied** (known bug); pass `--drawio-path` instead. |
 
 ---
 
@@ -1412,7 +1661,7 @@ The `biontoolkit.metadata` package provides a Python API for loading and validat
 from biontoolkit.metadata import load_global, load_model, resolve
 
 # Load the optional workspace-level global settings
-global_cfg = load_global("workspace.yaml")          # returns GlobalConfig | None
+global_cfg = load_global(".core_accelerate/global_settings.yaml")  # returns GlobalConfig | None
 
 # Load a model from a directory (settings.yaml + tables/*.yaml)
 # or from a single-file YAML
@@ -1520,7 +1769,6 @@ Feature activation is entirely flag-driven from YAML settings:
 | Source-key MERGE | automatic for a table without a surrogate key |
 | SCD Type 4 | `is_type4` column flag |
 | Infer missing records | `infer_missing_records_enabled: true` (or table `infer_missing_records`); needs UpdateSchema first |
-| Auto Loader | `use_auto_loader: true` in `source` |
 | Effective dates | `effective_dates_enabled: true` |
 
 Notebook generation is done programmatically — Jinja2 / template files are not used.
@@ -1536,7 +1784,7 @@ The `UpdateSchema` shared notebook (generated once per model into the dependency
 3. Creates auxiliary/metadata tables (see below) if they do not yet exist
 4. `CREATE TABLE IF NOT EXISTS` for every active model table — adds new columns with `ALTER TABLE … ADD COLUMNS` if the table already exists
 
-All creation steps are skipped when `dest_database_suppress_create: true` is set in `destination` settings (useful when the catalog/schema is managed externally).
+`dest_database_suppress_create: true` (in `destination`) skips step 2 (`CREATE SCHEMA`), step 3 (auxiliary/metadata tables) and the per-table `_Audit_DataQualityViolations` tables. The model tables in step 4 and the InferMissingRows `_InferStage` tables are still created. Use it when the schema is managed externally.
 
 ### Auxiliary tables created by UpdateSchema
 
@@ -1546,6 +1794,32 @@ All creation steps are skipped when `dest_database_suppress_create: true` is set
 | `HighWatermark` | `TableName STRING NOT NULL`, `ColumnName STRING NOT NULL`, `MaxValue STRING` | `use_high_watermark: true` in `source` |
 
 Note: `UpdateSchema`'s `CREATE TABLE IF NOT EXISTS` DDL includes the same framework columns as the table notebook's own DDL (`Audit_CreatedDateTime`, `Audit_ModifiedDateTime`; `Audit_EffectiveDate`/`Audit_ExpiredDate`/`Audit_RowIsCurrent` with `effective_dates_enabled`; `Audit_IsDeleted` with the soft-delete flag; `ChangeHash` with `change_hash_enabled` on a table with non-key business columns), and it backfills any of them missing from an existing table via `ALTER TABLE … ADD COLUMNS`. The Date Dimension (`is_date_table: true`) gets none of them, in its notebook or in `UpdateSchema`. These are system-injected and do not require any setting. `UpdateSchema` is a standalone notebook: RunAllNotebooks and the bundle job do not run it, and running it is optional, because table notebooks add missing framework columns themselves (see [Upgrade notes](#upgrade-notes)).
+
+### SCD Type 4 history table
+
+Each table with active `is_type4` columns gets ONE history table, `{catalog}.{database}.{TableName}_History` (for example `DimCustomer_History`), in the same catalog/schema as the base table. It holds EVERY version of the tracked columns, including the current one, exactly like SCD2 row versioning.
+
+- **Columns:** the surrogate key (`BINARY`), every active `is_type4` column in model column order (same type and quoting as the base table), `Audit_EffectiveDate TIMESTAMP`, `Audit_ExpiredDate TIMESTAMP`, `Audit_RowIsCurrent BOOLEAN`. The open (current) row has `Audit_ExpiredDate = 9999-12-31` and `Audit_RowIsCurrent = true`.
+- **Versioning:** each run compares every incoming source row (after expectations, key hashing and de-duplication) with that key's OPEN history row, null-safe over ALL tracked columns. No open row: a new open row is inserted. Any tracked column differs: the open row is expired (`Audit_RowIsCurrent = false`, `Audit_ExpiredDate` = the new row's `Audit_EffectiveDate`) and a new open row is inserted. Identical: nothing happens, so reruns and retries are no-ops. Changes to columns that are not `is_type4` do not create a version. Expire and insert are one atomic MERGE using one timestamp per run.
+- **Effective date:** with `effective_dates_enabled` the run's `Audit_EffectiveDate` (ISO-folder date, midnight rounding) is the same value the base table's SCD2 uses; otherwise one timestamp is captured per run. A changed value arriving with the same effective date as the open row updates that row in place (no zero-length or overlapping version).
+- **Deletes:** with `not_in_source_deletes_enabled` (hard or soft), the open history row of a key missing from the source snapshot is expired at the run timestamp; history rows are never physically deleted. A key that reappears starts a new version. `truncate_and_load` has no delete processing, so absent keys keep their open row, but changes are still versioned.
+- **Inferred rows:** `InferMissingRows` placeholders are not written to history; when the real member arrives its values start the first version.
+- **Duplicate surrogate keys** in one source batch fail the run (enable `dedup_source_enabled` or fix the source).
+- **Order:** the history MERGE runs after the main table write and before the high-watermark commit; it reads only the source batch and the history table.
+- **External tables:** with `managed_tables: false` the table has `LOCATION <destination root>/{TableName}_History`; managed tables have none.
+- **Layouts and engines:** `per_table`, `consolidated` and `parameterized` behave identically. DLT streaming raises on `is_type4`; DLT batch ignores it.
+
+As-of query (the values in force at a point in time):
+
+```sql
+SELECT *
+FROM main.gold.DimCustomer_History
+WHERE SK_Customer = :sk
+  AND Audit_EffectiveDate <= TIMESTAMP '2026-03-01 00:00:00'
+  AND Audit_ExpiredDate   >  TIMESTAMP '2026-03-01 00:00:00';
+```
+
+Current values: `WHERE Audit_RowIsCurrent = true`.
 
 All auxiliary tables are Delta tables (`USING delta`) created in the same catalog/schema as the model tables. Running UpdateSchema is safe to re-run at any time — all statements use `IF NOT EXISTS`.
 
@@ -1561,38 +1835,40 @@ BionToolkit provides three mechanisms for consuming projects to apply consistent
 
 Python code declared in `settings.yaml` that is injected as a notebook cell into **every table notebook generated for the model**. Unlike `table.settings.beginning_cell` (per-table, requires `beginning_cells_enabled: true`), the model-level cells apply globally and are always emitted when set.
 
-| Key (in `settings.yaml`, top-level) | Type | Default | Description |
+| Key (in `settings.yaml`, inside `settings:`) | Type | Default | Description |
 |--------------------------------------|------|---------|-------------|
-| `model_beginning_cell` | string \| null | `null` | Python injected after env-resolution / settings-dump, before any per-table `beginning_cell`. Applies to every table in the model. |
-| `model_end_cell` | string \| null | `null` | Python injected after any per-table `end_cell`, before VACUUM/OPTIMIZE. Applies to every table in the model. |
+| `model_beginning_cell` | string \| null | `null` | Python injected after env-resolution / settings-dump, before any per-table `beginning_cell`. Applies to every table in the model. Must be inside `settings:` (at the file root it is silently ignored). Ignored by DLT. |
+| `model_end_cell` | string \| null | `null` | Python injected after any per-table `end_cell`, before VACUUM/OPTIMIZE. Applies to every table in the model. Must be inside `settings:` (at the file root it is silently ignored). Ignored by DLT. |
 
-Works with `per_table`, `consolidated`, and `parameterized` artifact layouts.
+Works with `per_table`, `consolidated`, and `parameterized` artifact layouts; ignored by DLT pipelines.
 
 **Example — add a model-wide import and tag every run:**
 ```yaml
 # settings.yaml
-model_beginning_cell: |
-  import my_project.utils as _utils
-  _utils.log_run_start(table_name, catalog, database)
+settings:
+  model_beginning_cell: |
+    import my_project.utils as _utils
+    _utils.log_run_start(table_name, catalog, database)
 
-model_end_cell: |
-  _utils.log_run_end(table_name, catalog, database)
+  model_end_cell: |
+    _utils.log_run_end(table_name, catalog, database)
 ```
 
 ---
 
 ### Custom notebooks — `custom_notebooks`
 
-A list of hand-authored `.py` Databricks notebook files (paths relative to the model directory) that are copied into the output alongside generated notebooks at every `generate` or `deploy`. Use this for custom orchestration notebooks, reference notebooks, or any supplementary code the toolkit does not generate automatically.
+A list of hand-authored `.py` Databricks notebook files (paths relative to the model directory) that are copied into the output alongside generated notebooks at every `generate`. Use this for custom orchestration notebooks, reference notebooks, or any supplementary code the toolkit does not generate automatically.
 
 ```yaml
 # settings.yaml
-custom_notebooks:
-  - custom/InitSecrets.py
-  - custom/PostLoadAudit.py
+settings:
+  custom_notebooks:
+    - custom/InitSecrets.py
+    - custom/PostLoadAudit.py
 ```
 
-Each file is read as-is and written to the tables output folder. The files are picked up by all deployers (local and API) transparently.
+Each file is read as-is and written to the tables output folder. **`generate` only:** `deploy` (local or API) does not ship these notebooks; copy or deploy them yourself. Like `model_beginning_cell`, the key must be inside `settings:`.
 
 > **Tip:** Keep custom notebooks under a `custom/` subfolder of the model directory so they are clearly distinguished from generated content.
 
@@ -1626,6 +1902,6 @@ def post_generate(results, output_dir):
         target.write_text(text)
 ```
 
-The hook only runs when `--output <dir>` is specified (i.e., when files are actually written). Errors in the hook are reported as warnings and do not abort the run.
+The hook only runs from `generate` (never from `deploy`), and only when `--output <dir>` is specified (i.e., when files are actually written). Errors in the hook are reported as warnings and do not abort the run.
 
 > **Note:** `post_generate.py` discovery uses a walk-up search identical to `workspace.yaml`. A file at the repo root will be found regardless of which model is being generated.

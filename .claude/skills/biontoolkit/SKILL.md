@@ -70,7 +70,11 @@ upgrading), read **`references/yaml-cli-reference.md`** in this skill's folder.
 
 - Unity Catalog is **always required** — legacy `/mnt/` mount paths are not supported
 - `DATABRICKS_TOKEN` must come from the environment — never commit it to YAML
-- `<ENV:VARNAME>` tokens in YAML paths are resolved at deploy time
+- `<ENV:VARNAME>` tokens are resolved from the local environment only in deployment paths (and `source.path_template`), not in `destination.dest_storage_account`; an unset variable is an error. Use `<ENV:REPO_ROOT>/...` for local deploy paths; set per-environment storage under `environments.{env}.destination`
+- Never hardcode a catalog (or schema) name in `table_query`, file patterns or `streaming_source_variable`:
+  use the runtime tokens `{catalog}` / `{database}` (destination), `{source_catalog}` / `{source_database}`
+  (primary source) and `{source.<name>.catalog}` / `{source.<name>.database}` for extra sources defined in
+  `source.source_refs` (see the skill reference's "Runtime tokens and `source_refs`" section)
 - Model directories must contain a `settings.yaml` to be valid
 - ISO-folder high-watermark tables: never reset a table's `__iso_folder__` watermark to an
   older folder to reprocess history on an SCD2 table; reload it instead (empty the table and
@@ -85,3 +89,10 @@ upgrading), read **`references/yaml-cli-reference.md`** in this skill's folder.
   model, a table-based source (file sources are rejected) and a `table_query` that supplies one `foreign_<FK column name>_<dimension key column
   name>` column per dimension source key, in key order (not the business key under the FK's
   own name, which was the pre-0.5.60 form); see the skill reference's "Foreign keys" section
+- A hashed foreign key whose `foreign_table` names a dimension **table** that this model does
+  not build (no table YAML for it in this model, the table is inactive or `skip_on_build`, or
+  it belongs to another model) is a warning, not an error: the FK and its integer key load as
+  NULL on every row until that table is added to the model; then reload the fact. This is
+  about the whole dimension table being absent, not a key value with no matching row in an
+  existing dimension (that row still gets its normal hashed FK; `infer_missing_records_enabled`
+  can insert a placeholder dimension row for it)

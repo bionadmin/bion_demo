@@ -24,8 +24,8 @@ settings:
       d.UnitPrice,
       d.UnitPriceDiscount,
       d.LineTotal
-    FROM silver.yasilvermodel.Sales_SalesOrderDetail d
-    JOIN silver.yasilvermodel.Sales_SalesOrderHeader h
+    FROM {source_catalog}.{source_database}.Sales_SalesOrderDetail d
+    JOIN {source_catalog}.{source_database}.Sales_SalesOrderHeader h
       ON h.SalesOrderID = d.SalesOrderID
 columns:
 - name: SalesOrderLineKey

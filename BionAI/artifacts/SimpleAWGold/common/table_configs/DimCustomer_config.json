@@ -1,8 +1,6 @@
 {
   "table_name": "DimCustomer",
   "model_name": "SimpleAWGold",
-  "catalog": "gold",
-  "database": "yagoldmodel2",
   "source_type": "table",
   "source_path": "",
   "file_type": "parquet",
@@ -16,9 +14,7 @@
   "iso_date_folder_regex": "",
   "source_most_recent_file_only": false,
   "read_options": {},
-  "source_catalog": "silver",
-  "source_database": "yasilvermodel",
-  "table_query": "SELECT\n  c.CustomerID,\n  c.AccountNumber,\n  c.PersonID,\n  c.StoreID,\n  c.TerritoryID,\n  p.PersonType,\n  p.Title,\n  p.FirstName,\n  p.MiddleName,\n  p.LastName,\n  p.Suffix,\n  concat_ws(' ', p.FirstName, p.MiddleName, p.LastName) AS FullName,\n  p.EmailPromotion\nFROM silver.yasilvermodel.Sales_Customer c\nLEFT JOIN silver.yasilvermodel.Person_Person p\n  ON p.BusinessEntityID = c.PersonID\n",
+  "table_query": "SELECT\n  c.CustomerID,\n  c.AccountNumber,\n  c.PersonID,\n  c.StoreID,\n  c.TerritoryID,\n  p.PersonType,\n  p.Title,\n  p.FirstName,\n  p.MiddleName,\n  p.LastName,\n  p.Suffix,\n  concat_ws(' ', p.FirstName, p.MiddleName, p.LastName) AS FullName,\n  p.EmailPromotion\nFROM {source_catalog}.{source_database}.Sales_Customer c\nLEFT JOIN {source_catalog}.{source_database}.Person_Person p\n  ON p.BusinessEntityID = c.PersonID\n",
   "surrogate_keys_enabled": true,
   "passthrough_surrogate_keys": false,
   "effective_dates_enabled": false,
@@ -103,7 +99,7 @@
     "`ChangeHash`"
   ],
   "zorder_columns": [],
-  "create_table_ddl": "CREATE TABLE IF NOT EXISTS gold.yagoldmodel2.DimCustomer (\n  `CustomerKey` BINARY,\n  `CustomerKey_Id` BIGINT,\n  `CustomerID` INT,\n  `AccountNumber` STRING,\n  `PersonID` INT,\n  `StoreID` INT,\n  `TerritoryID` INT,\n  `PersonType` STRING,\n  `Title` STRING,\n  `FirstName` STRING,\n  `MiddleName` STRING,\n  `LastName` STRING,\n  `Suffix` STRING,\n  `FullName` STRING,\n  `EmailPromotion` INT,\n  Audit_CreatedDateTime TIMESTAMP,\n  Audit_ModifiedDateTime TIMESTAMP,\n  Audit_IsInferred BOOLEAN,\n  Audit_IsUnknown BOOLEAN,\n  ChangeHash BINARY\n)\nUSING delta",
+  "create_table_ddl": "CREATE TABLE IF NOT EXISTS {catalog}.{database}.DimCustomer (\n  `CustomerKey` BINARY,\n  `CustomerKey_Id` BIGINT,\n  `CustomerID` INT,\n  `AccountNumber` STRING,\n  `PersonID` INT,\n  `StoreID` INT,\n  `TerritoryID` INT,\n  `PersonType` STRING,\n  `Title` STRING,\n  `FirstName` STRING,\n  `MiddleName` STRING,\n  `LastName` STRING,\n  `Suffix` STRING,\n  `FullName` STRING,\n  `EmailPromotion` INT,\n  Audit_CreatedDateTime TIMESTAMP,\n  Audit_ModifiedDateTime TIMESTAMP,\n  Audit_IsInferred BOOLEAN,\n  Audit_IsUnknown BOOLEAN,\n  ChangeHash BINARY\n)\nUSING delta",
   "expectations": [],
   "beginning_cell": null,
   "pre_query_cell": null,

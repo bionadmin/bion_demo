@@ -43,6 +43,77 @@ displayHTML(
 
 # COMMAND ----------
 
+# ── Environment Resolution ─────────────────────────────────────────────────
+_bion_env = "dev"
+
+_ENV_CONFIG = {
+    "dev":  {
+        "catalog":             "silver",
+        "database":            "yasilvermodel",
+        "storage_account":     "",
+        "container":           "",
+        "folder_path":         "",
+        "volume_name":         "AdventureworksFolderBased2",
+        "source_catalog":      "bronze",
+        "source_database":     "raw",
+        "source_secret_scope": "",
+        "dest_secret_scope":   "",
+        "dest_root":           "",
+    },
+}
+if _bion_env not in _ENV_CONFIG:
+    raise ValueError(f"[BION] Unknown environment '{_bion_env}'. Available: {list(_ENV_CONFIG)}")
+
+_env_cfg = _ENV_CONFIG[_bion_env]
+catalog             = _env_cfg["catalog"]
+database            = _env_cfg["database"]
+storage_account     = _env_cfg["storage_account"]
+container           = _env_cfg["container"]
+folder_path         = _env_cfg["folder_path"]
+volume_name         = _env_cfg["volume_name"]
+# Empty source catalog / schema mean the destination (resolved once, here).
+source_catalog      = _env_cfg["source_catalog"] or catalog
+source_database     = _env_cfg["source_database"] or database
+source_secret_scope = _env_cfg["source_secret_scope"]
+dest_secret_scope   = _env_cfg["dest_secret_scope"]
+dest_root           = _env_cfg["dest_root"]
+
+# Fail fast with a clear message rather than emit `..TableName` into SQL
+if not catalog or not database:
+    raise ValueError(f"[BION] Environment '{_bion_env}' resolved with empty catalog={catalog!r} / database={database!r}. Set dest_catalog and target_database in the global destination block of settings.yaml (or in the environment profile).")
+
+# Substitution helper — resolves the known {token} placeholders in user-supplied
+# text (paths, queries, patterns) against the variables above. Anything else in
+# braces ({}, {0}, {a,b}, unknown names) is left untouched.
+def bion_subst(_s):
+    if not isinstance(_s, str) or '{' not in _s:
+        return _s
+    import re as _re
+    _vals = {
+        "catalog": catalog,
+        "database": database,
+        "source_catalog": source_catalog,
+        "source_database": source_database,
+        "storage_account": storage_account,
+        "container": container,
+        "folder_path": folder_path,
+        "volume_name": volume_name,
+        "source_secret_scope": source_secret_scope,
+        "dest_secret_scope": dest_secret_scope,
+        "dest_root": dest_root,
+    }
+    return _re.sub(
+        r"\{(" + "|".join(_vals) + r")\}", lambda _m: str(_vals[_m.group(1)]), _s
+    )
+
+# Resolve path tokens inside the profile's folder_path / volume_name values.
+folder_path = bion_subst(folder_path)
+volume_name = bion_subst(volume_name)
+
+print(f"[BION] Environment: {_bion_env} | catalog: {catalog}")
+
+# COMMAND ----------
+
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.functions import (
@@ -52,8 +123,6 @@ from pyspark.sql.functions import (
 from pyspark.sql.types import BinaryType, LongType
 from delta.tables import DeltaTable
 
-catalog  = _cfg["catalog"]
-database = _cfg["database"]
 
 if _cfg.get("ansi_mode"):
     spark.sql("SET spark.sql.ansi.enabled = true")
@@ -87,8 +156,8 @@ if _beginning_cell:
 
 # Source path and file pattern (file-based)
 if _cfg["source_type"] == "file":
-    source_path  = _env_subst(_cfg["source_path"]) if "_env_subst" in dir() else _cfg["source_path"]
-    file_pattern = _cfg["file_pattern"]
+    source_path  = bion_subst(_cfg["source_path"])
+    file_pattern = bion_subst(_cfg["file_pattern"])
 
     if _cfg.get("use_iso_dated_folders") and not _cfg.get("iso_folder_hwm_mode"):
         import re as _re
@@ -288,13 +357,11 @@ if _cfg["source_type"] == "file" and not _cfg.get("hwm_file_path_mode", False):
         source_df.createOrReplaceTempView("raw_source")
         source_df = spark.sql("SELECT\n" + ",\n".join(_sel_exprs) + "\nFROM raw_source")
 elif _cfg["source_type"] != "file":
-    _src_cat   = _cfg.get("source_catalog") or catalog
-    _src_db    = _cfg.get("source_database") or database
     _tbl_query = _cfg.get("table_query")
     if _tbl_query:
-        source_df = spark.sql(_tbl_query)
+        source_df = spark.sql(bion_subst(_tbl_query))
     else:
-        source_df = spark.read.table(f"{_src_cat}.{_src_db}.{table_name}")
+        source_df = spark.read.table(f"{source_catalog}.{source_database}.{table_name}")
 
 # COMMAND ----------
 
@@ -327,7 +394,7 @@ if _cfg.get("use_high_watermark"):
     _hwm_table = f"{catalog}.{database}.HighWatermark"
     if _cfg.get("hwm_file_path_mode"):
         # File-path HWM mode
-        _hwm_root = _env_subst(_cfg.get("hwm_source_root", "")) if "_env_subst" in dir() else _cfg.get("hwm_source_root", "")
+        _hwm_root = bion_subst(_cfg.get("hwm_source_root", ""))
         if _cfg.get("iso_folder_hwm_mode"):
             # folder-level HWM: no intra-folder file filter
             _hwm_val = None
@@ -411,28 +478,40 @@ if _cfg.get("use_high_watermark"):
         except Exception:
             _hwm_val = None
 
-        if _hwm_val is not None:
-            source_df = source_df.filter(col(_hwm_col) > lit(_hwm_val))
-
-        _max_hwm = source_df.agg({_hwm_col: "max"}).collect()[0][0]
+        # SWB-8: NULL > x is never true, so rows with a NULL watermark column are kept
+        # explicitly (hwm_include_null_rows, default true) and counted in the same
+        # aggregation that finds the max. max() ignores NULLs, so they never become
+        # the watermark; a batch with only NULL rows leaves _max_hwm None (no commit).
+        _hwm_null_rows = 0
+        if _cfg.get("hwm_include_null_rows", True):
+            if _hwm_val is not None:
+                source_df = source_df.filter((col(_hwm_col) > lit(_hwm_val)) | col(_hwm_col).isNull())
+            _hwm_agg = source_df.agg(
+                F.max(col(_hwm_col)),
+                F.sum(F.when(col(_hwm_col).isNull(), 1).otherwise(0)),
+            ).collect()[0]
+            _max_hwm = _hwm_agg[0]
+            _hwm_null_rows = int(_hwm_agg[1] or 0)
+            if _hwm_null_rows > 0:
+                print(f"[BION] {table_name}: {_hwm_null_rows} rows with NULL {_hwm_col} included (re-read every run)")
+        else:
+            if _hwm_val is not None:
+                # Opt-out: extra scan so the rows the filter drops are never lost silently
+                _hwm_null_rows = source_df.filter(col(_hwm_col).isNull()).count()
+                source_df = source_df.filter(col(_hwm_col) > lit(_hwm_val))
+            _max_hwm = source_df.agg({_hwm_col: "max"}).collect()[0][0]
+            if _hwm_null_rows > 0:
+                print(f"[BION] WARNING {table_name}: {_hwm_null_rows} rows with NULL {_hwm_col} excluded (hwm_include_null_rows=false); they are never loaded")
         # HWM commit deferred — see HWM Commit cell (runs after target MERGE)
 
 # COMMAND ----------
 
 # Create target Delta table if it does not exist
 if _cfg.get("include_create_statements") and _cfg.get("create_table_ddl"):
-    spark.sql(_cfg["create_table_ddl"])
-    # SCD Type 4 history tables — one per tracked column
-    for _t4 in _cfg.get("type4_columns", []):
-        _hist_tbl = f"{catalog}.{database}.{table_name}_{_t4['name']}_History"
-        spark.sql(f"""
-            CREATE TABLE IF NOT EXISTS {_hist_tbl} (
-              {_t4['sk_name']} BINARY,
-              {_t4['name']} {_t4['type']},
-              Audit_EffectiveDate TIMESTAMP,
-              Audit_ExpiredDate TIMESTAMP
-            ) USING delta
-        """)
+    spark.sql(bion_subst(_cfg["create_table_ddl"]))
+    # SCD Type 4: one history table ({table}_History) for all tracked columns
+    if _cfg.get("type4_history_ddl"):
+        spark.sql(bion_subst(_cfg["type4_history_ddl"]))
 
 # COMMAND ----------
 
@@ -595,32 +674,12 @@ try:
     except Exception:
         pass  # Table may not exist yet on first run — CREATE TABLE cell handles creation
 
-    # SCD Type 4 history capture — record previous column values before main MERGE
-    if _cfg.get("type4_columns"):
-        source_df.createOrReplaceTempView("_source_data")
-        for _t4 in _cfg["type4_columns"]:
-            _t4_name = _t4['name']
-            _t4_sk   = _t4['sk_name']
-            _hist_uc = f"{catalog}.{database}.{table_name}_{_t4_name}_History"
-            spark.sql(f"""
-            MERGE INTO {_hist_uc} AS hist
-            USING (
-              SELECT t.{_t4_sk}, t.{_t4_name},
-                     t.Audit_CreatedDateTime AS Audit_EffectiveDate,
-                     current_timestamp() AS Audit_ExpiredDate
-              FROM {catalog}.{database}.{table_name} t
-              INNER JOIN _source_data s ON t.{_t4_sk} = s.{_t4_sk}
-              WHERE NOT (t.{_t4_name} <=> s.{_t4_name})
-            ) AS src
-            ON hist.{_t4_sk} = src.{_t4_sk}
-            AND hist.Audit_EffectiveDate = src.Audit_EffectiveDate
-            WHEN NOT MATCHED THEN INSERT *
-        """)
-
     if _cfg.get("truncate_and_load"):
         # Truncate-and-load: full table replace — atomically clear then append all source rows
+        # BUG-11: drop the expectations' `_exp_<name>` flag columns (MERGE lists target columns
+        # explicitly; this append writes every column). source_df itself is left unchanged.
         spark.sql(f"TRUNCATE TABLE {catalog}.{database}.{table_name}")
-        source_df.write.mode("append").format("delta").saveAsTable(f"{catalog}.{database}.{table_name}")
+        source_df.drop(*[c for c in source_df.columns if c.startswith('_exp_')]).write.mode("append").format("delta").saveAsTable(f"{catalog}.{database}.{table_name}")
     elif _cfg.get("effective_dates_enabled"):
         # SCD2: initialise legacy rows (NULL Audit_RowIsCurrent) so the SCD2 merge and the stale-folder
         # guard see them as current history. Probe first: steady-state runs rewrite nothing. Only keys
@@ -665,11 +724,8 @@ try:
               {_change_cond}AND t.Audit_RowIsCurrent = true
               AND t.Audit_EffectiveDate < s.Audit_EffectiveDate
         """)
-        _eff_date = (
-            source_df.select("Audit_EffectiveDate").limit(1).collect()[0][0]
-            if source_df.count() > 0 else None
-        )
-        _eff_date_col = lit(_eff_date) if _eff_date is not None else current_timestamp()
+        # Expiry date = the run's effective date (_eff_date_col, captured once before the
+        # column expressions): identical to the new versions' Audit_EffectiveDate.
         _expired = (
             _expired
             .withColumn("Audit_ExpiredDate", _eff_date_col)
@@ -764,6 +820,74 @@ try:
           {_insert_vals}
         ){_not_in_src}
     """)
+except BaseException:
+    _release_source_cache()  # failed: do not leave the cache pinned on a shared cluster
+    raise
+
+# COMMAND ----------
+
+try:
+    # SCD Type 4 history: {table}_History holds EVERY version of the tracked columns (like SCD2).
+    # Compared against the OPEN history row (null-safe, all tracked columns): no open row ->
+    # new open row; differs -> expire it + new open row; identical -> nothing (retry-safe).
+    if _cfg.get("type4_columns"):
+        from pyspark.sql.functions import current_timestamp, date_format, lit
+        _t4_cols = _cfg['type4_columns']
+        _t4_sk   = _t4_cols[0]['sk_name']
+        _t4_q    = [c['quoted'] for c in _t4_cols]
+        _hist_uc = f"{catalog}.{database}.{table_name}_History"
+        if _cfg.get("effective_dates_enabled"):
+            # Run timestamp = the effective date SCD2 uses for this run (_eff_date_col, captured once)
+            _t4_ts_col = _eff_date_col
+        else:
+            # One run timestamp, used for BOTH the expiry and the new row's Audit_EffectiveDate
+            _t4_ts_col = current_timestamp()
+        _t4_ts = spark.range(1).select(
+            date_format(_t4_ts_col, 'yyyy-MM-dd HH:mm:ss.SSSSSS')
+        ).collect()[0][0]
+        _t4_tsx = f"CAST('{_t4_ts}' AS TIMESTAMP)"
+        source_df.createOrReplaceTempView("_t4_source")
+        # Duplicate surrogate keys would create two open versions: fail instead of picking a row
+        if spark.sql(f"SELECT 1 FROM _t4_source GROUP BY {_t4_sk} HAVING count(*) > 1 LIMIT 1").count() > 0:
+            raise RuntimeError(
+                f"SCD Type 4 history: duplicate {_t4_sk} values in the source batch of {table_name}. "
+                "Enable dedup_source_enabled or fix the source."
+            )
+        def _t4_differs(a, b):
+            _p = [f"NOT ({a}.{c} <=> {b}.{c})" for c in _t4_q]
+            return _p[0] if len(_p) == 1 else "(" + " OR ".join(_p) + ")"
+        _t4_sel = "".join(f", s.{c}" for c in _t4_q)
+        _t4_cols_sql = ", ".join([_t4_sk, *_t4_q, "Audit_EffectiveDate", "Audit_ExpiredDate", "Audit_RowIsCurrent"])
+        _t4_vals_sql = ", ".join([f"src.{_t4_sk}", *[f"src.{c}" for c in _t4_q], _t4_tsx, "CAST('9999-12-31' AS TIMESTAMP)", "true"])
+        _t4_in_place = ", ".join(f"hist.{c} = src.{c}" for c in _t4_q)
+        _t4_lines = [
+            f"MERGE INTO {_hist_uc} AS hist",
+            "USING (",
+            f"  SELECT s.{_t4_sk} AS _merge_key, s.{_t4_sk}{_t4_sel}",
+            "  FROM _t4_source s",
+            "  UNION ALL",
+            f"  SELECT NULL AS _merge_key, s.{_t4_sk}{_t4_sel}",
+            "  FROM _t4_source s",
+            f"  LEFT JOIN {_hist_uc} o ON o.{_t4_sk} = s.{_t4_sk} AND o.Audit_RowIsCurrent = true",
+            f"  WHERE o.{_t4_sk} IS NULL",
+            f"     OR ({_t4_differs('o', 's')} AND o.Audit_EffectiveDate < {_t4_tsx})",
+            ") AS src",
+            f"ON hist.{_t4_sk} = src._merge_key AND hist.Audit_RowIsCurrent = true",
+            f"WHEN MATCHED AND {_t4_differs('hist', 'src')} AND hist.Audit_EffectiveDate < {_t4_tsx} THEN",
+            f"  UPDATE SET hist.Audit_ExpiredDate = {_t4_tsx}, hist.Audit_RowIsCurrent = false",
+            f"WHEN MATCHED AND {_t4_differs('hist', 'src')} THEN",
+            f"  UPDATE SET {_t4_in_place}",
+            "WHEN NOT MATCHED AND src._merge_key IS NULL THEN",
+            f"  INSERT ({_t4_cols_sql})",
+            f"  VALUES ({_t4_vals_sql})",
+        ]
+        if _cfg.get("not_in_source_deletes_enabled") and not _cfg.get("truncate_and_load"):
+            # Open history rows of keys absent from the full source snapshot are expired (like the SCD2 NISD)
+            _t4_lines += [
+                "WHEN NOT MATCHED BY SOURCE AND hist.Audit_RowIsCurrent = true THEN",
+                f"  UPDATE SET hist.Audit_ExpiredDate = {_t4_tsx}, hist.Audit_RowIsCurrent = false",
+            ]
+        spark.sql("\n".join(_t4_lines))
 except BaseException:
     _release_source_cache()  # failed: do not leave the cache pinned on a shared cluster
     raise

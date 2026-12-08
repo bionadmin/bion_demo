@@ -31,3 +31,15 @@ settings:
     local_deployment_enabled: true
     local_process_path: artifacts/SimpleAWGold/tables
     local_dependency_path: artifacts/SimpleAWGold/common
+
+  environments:
+    detection:
+      method: none
+      default_env: dev
+    dev:
+      source:
+        source_catalog: silver
+        source_database: yasilvermodel
+      destination:
+        dest_catalog: gold
+        target_database: yagoldmodel2

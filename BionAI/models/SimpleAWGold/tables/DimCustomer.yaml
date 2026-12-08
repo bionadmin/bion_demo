@@ -15,8 +15,8 @@ settings:
       p.Suffix,
       concat_ws(' ', p.FirstName, p.MiddleName, p.LastName) AS FullName,
       p.EmailPromotion
-    FROM silver.yasilvermodel.Sales_Customer c
-    LEFT JOIN silver.yasilvermodel.Person_Person p
+    FROM {source_catalog}.{source_database}.Sales_Customer c
+    LEFT JOIN {source_catalog}.{source_database}.Person_Person p
       ON p.BusinessEntityID = c.PersonID
 columns:
 - name: CustomerKey

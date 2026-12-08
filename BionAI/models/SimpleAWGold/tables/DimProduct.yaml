@@ -23,7 +23,7 @@ settings:
       CAST(SellStartDate AS DATE)    AS SellStartDate,
       CAST(SellEndDate AS DATE)      AS SellEndDate,
       CAST(DiscontinuedDate AS DATE) AS DiscontinuedDate
-    FROM silver.yasilvermodel.Production_Product
+    FROM {source_catalog}.{source_database}.Production_Product
 columns:
 - name: ProductKey
   data_type: binary

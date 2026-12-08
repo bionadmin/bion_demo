@@ -60,7 +60,7 @@ def _run(name: str, path: str, params: dict, retries: int = 0) -> str:
 
 # Dependency-aware scheduling (settings.depends_on): a table is submitted only when every
 # table it depends on finished ok. Dependents of a failed table are never submitted.
-_deps = {'FactSalesOrder': ['DimProduct']}
+_deps = {'FactSalesOrder': ['DimProduct', 'DimDate']}
 _jobs = {_j[0]: _j for _j in _table_runs}
 _pending = [_j[0] for _j in _table_runs]
 _status: dict[str, str] = {}  # name -> 'ok' | 'failed' | 'blocked'

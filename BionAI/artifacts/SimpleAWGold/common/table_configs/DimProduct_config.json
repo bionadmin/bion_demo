@@ -1,8 +1,6 @@
 {
   "table_name": "DimProduct",
   "model_name": "SimpleAWGold",
-  "catalog": "gold",
-  "database": "yagoldmodel2",
   "source_type": "table",
   "source_path": "",
   "file_type": "parquet",
@@ -16,9 +14,7 @@
   "iso_date_folder_regex": "",
   "source_most_recent_file_only": false,
   "read_options": {},
-  "source_catalog": "silver",
-  "source_database": "yasilvermodel",
-  "table_query": "SELECT\n  ProductID,\n  Name AS ProductName,\n  ProductNumber,\n  MakeFlag,\n  FinishedGoodsFlag,\n  Color,\n  Size,\n  SizeUnitMeasureCode,\n  Weight,\n  WeightUnitMeasureCode,\n  ProductLine,\n  Class,\n  Style,\n  StandardCost,\n  ListPrice,\n  DaysToManufacture,\n  ProductSubcategoryID,\n  ProductModelID,\n  CAST(SellStartDate AS DATE)    AS SellStartDate,\n  CAST(SellEndDate AS DATE)      AS SellEndDate,\n  CAST(DiscontinuedDate AS DATE) AS DiscontinuedDate\nFROM silver.yasilvermodel.Production_Product\n",
+  "table_query": "SELECT\n  ProductID,\n  Name AS ProductName,\n  ProductNumber,\n  MakeFlag,\n  FinishedGoodsFlag,\n  Color,\n  Size,\n  SizeUnitMeasureCode,\n  Weight,\n  WeightUnitMeasureCode,\n  ProductLine,\n  Class,\n  Style,\n  StandardCost,\n  ListPrice,\n  DaysToManufacture,\n  ProductSubcategoryID,\n  ProductModelID,\n  CAST(SellStartDate AS DATE)    AS SellStartDate,\n  CAST(SellEndDate AS DATE)      AS SellEndDate,\n  CAST(DiscontinuedDate AS DATE) AS DiscontinuedDate\nFROM {source_catalog}.{source_database}.Production_Product\n",
   "surrogate_keys_enabled": true,
   "passthrough_surrogate_keys": false,
   "effective_dates_enabled": false,
@@ -111,7 +107,7 @@
     "`ChangeHash`"
   ],
   "zorder_columns": [],
-  "create_table_ddl": "CREATE TABLE IF NOT EXISTS gold.yagoldmodel2.DimProduct (\n  `ProductKey` BINARY,\n  `ProductKey_Id` BIGINT,\n  `ProductID` INT,\n  `ProductName` STRING,\n  `ProductNumber` STRING,\n  `MakeFlag` BOOLEAN,\n  `FinishedGoodsFlag` BOOLEAN,\n  `Color` STRING,\n  `Size` STRING,\n  `SizeUnitMeasureCode` STRING,\n  `Weight` DECIMAL(8,2),\n  `WeightUnitMeasureCode` STRING,\n  `ProductLine` STRING,\n  `Class` STRING,\n  `Style` STRING,\n  `StandardCost` DECIMAL(19,4),\n  `ListPrice` DECIMAL(19,4),\n  `DaysToManufacture` INT,\n  `ProductSubcategoryID` INT,\n  `ProductModelID` INT,\n  `SellStartDate` DATE,\n  `SellEndDate` DATE,\n  `DiscontinuedDate` DATE,\n  Audit_CreatedDateTime TIMESTAMP,\n  Audit_ModifiedDateTime TIMESTAMP,\n  Audit_IsInferred BOOLEAN,\n  Audit_IsUnknown BOOLEAN,\n  ChangeHash BINARY\n)\nUSING delta",
+  "create_table_ddl": "CREATE TABLE IF NOT EXISTS {catalog}.{database}.DimProduct (\n  `ProductKey` BINARY,\n  `ProductKey_Id` BIGINT,\n  `ProductID` INT,\n  `ProductName` STRING,\n  `ProductNumber` STRING,\n  `MakeFlag` BOOLEAN,\n  `FinishedGoodsFlag` BOOLEAN,\n  `Color` STRING,\n  `Size` STRING,\n  `SizeUnitMeasureCode` STRING,\n  `Weight` DECIMAL(8,2),\n  `WeightUnitMeasureCode` STRING,\n  `ProductLine` STRING,\n  `Class` STRING,\n  `Style` STRING,\n  `StandardCost` DECIMAL(19,4),\n  `ListPrice` DECIMAL(19,4),\n  `DaysToManufacture` INT,\n  `ProductSubcategoryID` INT,\n  `ProductModelID` INT,\n  `SellStartDate` DATE,\n  `SellEndDate` DATE,\n  `DiscontinuedDate` DATE,\n  Audit_CreatedDateTime TIMESTAMP,\n  Audit_ModifiedDateTime TIMESTAMP,\n  Audit_IsInferred BOOLEAN,\n  Audit_IsUnknown BOOLEAN,\n  ChangeHash BINARY\n)\nUSING delta",
   "expectations": [],
   "beginning_cell": null,
   "pre_query_cell": null,

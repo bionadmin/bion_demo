@@ -23,7 +23,7 @@ settings:
       TaxAmt,
       Freight,
       TotalDue
-    FROM silver.yasilvermodel.Sales_SalesOrderHeader
+    FROM {source_catalog}.{source_database}.Sales_SalesOrderHeader
 columns:
 - name: SalesOrderKey
   data_type: binary

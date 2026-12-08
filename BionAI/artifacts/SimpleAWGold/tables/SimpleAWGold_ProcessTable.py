@@ -37,6 +37,77 @@ displayHTML(
 
 # COMMAND ----------
 
+# ── Environment Resolution ─────────────────────────────────────────────────
+_bion_env = "dev"
+
+_ENV_CONFIG = {
+    "dev":  {
+        "catalog":             "gold",
+        "database":            "yagoldmodel2",
+        "storage_account":     "",
+        "container":           "",
+        "folder_path":         "",
+        "volume_name":         "",
+        "source_catalog":      "silver",
+        "source_database":     "yasilvermodel",
+        "source_secret_scope": "",
+        "dest_secret_scope":   "",
+        "dest_root":           "",
+    },
+}
+if _bion_env not in _ENV_CONFIG:
+    raise ValueError(f"[BION] Unknown environment '{_bion_env}'. Available: {list(_ENV_CONFIG)}")
+
+_env_cfg = _ENV_CONFIG[_bion_env]
+catalog             = _env_cfg["catalog"]
+database            = _env_cfg["database"]
+storage_account     = _env_cfg["storage_account"]
+container           = _env_cfg["container"]
+folder_path         = _env_cfg["folder_path"]
+volume_name         = _env_cfg["volume_name"]
+# Empty source catalog / schema mean the destination (resolved once, here).
+source_catalog      = _env_cfg["source_catalog"] or catalog
+source_database     = _env_cfg["source_database"] or database
+source_secret_scope = _env_cfg["source_secret_scope"]
+dest_secret_scope   = _env_cfg["dest_secret_scope"]
+dest_root           = _env_cfg["dest_root"]
+
+# Fail fast with a clear message rather than emit `..TableName` into SQL
+if not catalog or not database:
+    raise ValueError(f"[BION] Environment '{_bion_env}' resolved with empty catalog={catalog!r} / database={database!r}. Set dest_catalog and target_database in the global destination block of settings.yaml (or in the environment profile).")
+
+# Substitution helper — resolves the known {token} placeholders in user-supplied
+# text (paths, queries, patterns) against the variables above. Anything else in
+# braces ({}, {0}, {a,b}, unknown names) is left untouched.
+def bion_subst(_s):
+    if not isinstance(_s, str) or '{' not in _s:
+        return _s
+    import re as _re
+    _vals = {
+        "catalog": catalog,
+        "database": database,
+        "source_catalog": source_catalog,
+        "source_database": source_database,
+        "storage_account": storage_account,
+        "container": container,
+        "folder_path": folder_path,
+        "volume_name": volume_name,
+        "source_secret_scope": source_secret_scope,
+        "dest_secret_scope": dest_secret_scope,
+        "dest_root": dest_root,
+    }
+    return _re.sub(
+        r"\{(" + "|".join(_vals) + r")\}", lambda _m: str(_vals[_m.group(1)]), _s
+    )
+
+# Resolve path tokens inside the profile's folder_path / volume_name values.
+folder_path = bion_subst(folder_path)
+volume_name = bion_subst(volume_name)
+
+print(f"[BION] Environment: {_bion_env} | catalog: {catalog}")
+
+# COMMAND ----------
+
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.functions import (
@@ -46,8 +117,6 @@ from pyspark.sql.functions import (
 from pyspark.sql.types import BinaryType, LongType
 from delta.tables import DeltaTable
 
-catalog  = _cfg["catalog"]
-database = _cfg["database"]
 
 if _cfg.get("ansi_mode"):
     spark.sql("SET spark.sql.ansi.enabled = true")
@@ -81,8 +150,8 @@ if _beginning_cell:
 
 # Source path and file pattern (file-based)
 if _cfg["source_type"] == "file":
-    source_path  = _env_subst(_cfg["source_path"]) if "_env_subst" in dir() else _cfg["source_path"]
-    file_pattern = _cfg["file_pattern"]
+    source_path  = bion_subst(_cfg["source_path"])
+    file_pattern = bion_subst(_cfg["file_pattern"])
 
     if _cfg.get("use_iso_dated_folders"):
         import re as _re
@@ -130,13 +199,11 @@ if _cfg["source_type"] == "file" and not _cfg.get("hwm_file_path_mode", False):
         source_df.createOrReplaceTempView("raw_source")
         source_df = spark.sql("SELECT\n" + ",\n".join(_sel_exprs) + "\nFROM raw_source")
 elif _cfg["source_type"] != "file":
-    _src_cat   = _cfg.get("source_catalog") or catalog
-    _src_db    = _cfg.get("source_database") or database
     _tbl_query = _cfg.get("table_query")
     if _tbl_query:
-        source_df = spark.sql(_tbl_query)
+        source_df = spark.sql(bion_subst(_tbl_query))
     else:
-        source_df = spark.read.table(f"{_src_cat}.{_src_db}.{table_name}")
+        source_df = spark.read.table(f"{source_catalog}.{source_database}.{table_name}")
 
 # COMMAND ----------
 
@@ -185,7 +252,7 @@ if _cfg.get("use_high_watermark"):
     _hwm_table = f"{catalog}.{database}.HighWatermark"
     if _cfg.get("hwm_file_path_mode"):
         # File-path HWM mode
-        _hwm_root = _env_subst(_cfg.get("hwm_source_root", "")) if "_env_subst" in dir() else _cfg.get("hwm_source_root", "")
+        _hwm_root = bion_subst(_cfg.get("hwm_source_root", ""))
         _sentinel = "__file_path__"
         try:
             _hwm_df  = spark.sql(
@@ -353,10 +420,10 @@ if _cfg.get("infer_stage"):
 
 # Create target Delta table if it does not exist
 if _cfg.get("include_create_statements") and _cfg.get("create_table_ddl"):
-    spark.sql(_cfg["create_table_ddl"])
+    spark.sql(bion_subst(_cfg["create_table_ddl"]))
     # SCD Type 4: one history table ({table}_History) for all tracked columns
     if _cfg.get("type4_history_ddl"):
-        spark.sql(_cfg["type4_history_ddl"])
+        spark.sql(bion_subst(_cfg["type4_history_ddl"]))
 
 # COMMAND ----------
 
@@ -576,11 +643,8 @@ try:
               {_change_cond}AND t.Audit_RowIsCurrent = true
               AND t.Audit_EffectiveDate < s.Audit_EffectiveDate{_not_inf}
         """)
-        _eff_date = (
-            source_df.select("Audit_EffectiveDate").limit(1).collect()[0][0]
-            if source_df.count() > 0 else None
-        )
-        _eff_date_col = lit(_eff_date) if _eff_date is not None else current_timestamp()
+        # Expiry date = the run's effective date (_eff_date_col, captured once before the
+        # column expressions): identical to the new versions' Audit_EffectiveDate.
         _expired = (
             _expired
             .withColumn("Audit_ExpiredDate", _eff_date_col)
@@ -720,10 +784,8 @@ try:
         _t4_q    = [c['quoted'] for c in _t4_cols]
         _hist_uc = f"{catalog}.{database}.{table_name}_History"
         if _cfg.get("effective_dates_enabled"):
-            # Run timestamp = the effective date SCD2 uses for this run (one value, captured once)
-            _t4_eff = source_df.select('Audit_EffectiveDate').limit(1).collect()
-            _t4_empty = current_timestamp()
-            _t4_ts_col = lit(_t4_eff[0][0]) if _t4_eff else _t4_empty
+            # Run timestamp = the effective date SCD2 uses for this run (_eff_date_col, captured once)
+            _t4_ts_col = _eff_date_col
         else:
             # One run timestamp, used for BOTH the expiry and the new row's Audit_EffectiveDate
             _t4_ts_col = current_timestamp()
